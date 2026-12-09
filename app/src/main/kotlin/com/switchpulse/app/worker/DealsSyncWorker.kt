@@ -44,8 +44,20 @@ class DealsSyncWorker(
 
         refreshResult.getOrNull()?.let { freshDeals ->
             val alerts = repository.findWishlistPriceAlerts(freshDeals, settings)
-            if (alerts.isNotEmpty()) {
-                showPriceAlertNotifications(alerts)
+            val previouslyNotified = repository.preferences.getNotifiedPriceAlerts()
+            val freshAlerts = alerts.filter { (_, deal) ->
+                val prevPrice = previouslyNotified[deal.id]
+                prevPrice == null || deal.discountedPriceEur < prevPrice - 0.01
+            }
+            if (freshAlerts.isNotEmpty()) {
+                showPriceAlertNotifications(freshAlerts)
+            }
+            val updatedNotified = alerts.associate { (_, deal) ->
+                val prev = previouslyNotified[deal.id]
+                deal.id to if (prev != null) minOf(prev, deal.discountedPriceEur) else deal.discountedPriceEur
+            }
+            if (updatedNotified != previouslyNotified) {
+                repository.preferences.saveNotifiedPriceAlerts(updatedNotified)
             }
         }
 
@@ -56,7 +68,11 @@ class DealsSyncWorker(
                 currentVersionCode = BuildConfig.VERSION_CODE
             )
             if (updateResult is UpdateCheckResult.UpdateAvailable) {
-                showUpdateNotification(updateResult.release.tagName)
+                val tag = updateResult.release.tagName
+                if (tag != repository.preferences.getLastNotifiedUpdateTag()) {
+                    showUpdateNotification(tag)
+                    repository.preferences.saveLastNotifiedUpdateTag(tag)
+                }
             }
         }
 

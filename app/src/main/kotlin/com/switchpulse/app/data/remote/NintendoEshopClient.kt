@@ -585,14 +585,16 @@ class NintendoEshopClient(
         if (uncachedTargets.isEmpty()) return@coroutineScope result
 
         val tagMapDeferred = async(Dispatchers.IO) { ensureTagNamesLoaded() }
-        val resolvedPairs = uncachedTargets.map { normTitle ->
+        val resolvedLookups = uncachedTargets.map { normTitle ->
             async(Dispatchers.IO) {
-                val appId = semaphore.withPermit { lookupSteamAppId(normTitle) }
-                normTitle to appId
+                val lookup = semaphore.withPermit { lookupSteamAppId(normTitle) }
+                normTitle to lookup
             }
         }.awaitAll()
 
-        val appIdsByNormTitle = resolvedPairs.mapNotNull { (norm, appId) -> appId?.let { norm to it } }
+        val appIdsByNormTitle = resolvedLookups.mapNotNull { (norm, lookup) ->
+            (lookup as? SteamAppIdLookup.Found)?.let { norm to it.appId }
+        }
         val tagMap = tagMapDeferred.await()
         val uniqueAppIds = appIdsByNormTitle.map { it.second }.distinct()
         val browseById = if (uniqueAppIds.isNotEmpty()) {
@@ -601,47 +603,57 @@ class NintendoEshopClient(
             emptyMap()
         }
 
-        val toPersist = ArrayList<CachedSteamLookup>(resolvedPairs.size)
-        resolvedPairs.forEach { (normTitle, appId) ->
-            if (appId == null) {
-                toPersist.add(CachedSteamLookup(normTitle = normTitle, found = false, fetchedAtMs = nowMs))
-            } else {
-                val enriched = (browseById[appId] ?: SteamAcclaim()).copy(appId = appId)
-                result[normTitle] = enriched
-                toPersist.add(
-                    CachedSteamLookup(
-                        normTitle = normTitle,
-                        appId = appId,
-                        found = true,
-                        reviewCount = enriched.reviewCount,
-                        positivePercent = enriched.positivePercent,
-                        tagIds = enriched.tagIds,
-                        tagNames = enriched.tagNames,
-                        developer = enriched.developer,
-                        shortDescription = enriched.shortDescription,
-                        fetchedAtMs = nowMs
+        val toPersist = ArrayList<CachedSteamLookup>(resolvedLookups.size)
+        resolvedLookups.forEach { (normTitle, lookup) ->
+            when (lookup) {
+                SteamAppIdLookup.TransientError -> {
+                    // Do not poison the 7-day miss cache on HTTP 429 / network errors.
+                }
+                SteamAppIdLookup.NotFound -> {
+                    toPersist.add(CachedSteamLookup(normTitle = normTitle, found = false, fetchedAtMs = nowMs))
+                }
+                is SteamAppIdLookup.Found -> {
+                    val appId = lookup.appId
+                    val enriched = (browseById[appId] ?: SteamAcclaim()).copy(appId = appId)
+                    result[normTitle] = enriched
+                    toPersist.add(
+                        CachedSteamLookup(
+                            normTitle = normTitle,
+                            appId = appId,
+                            found = true,
+                            reviewCount = enriched.reviewCount,
+                            positivePercent = enriched.positivePercent,
+                            tagIds = enriched.tagIds,
+                            tagNames = enriched.tagNames,
+                            developer = enriched.developer,
+                            shortDescription = enriched.shortDescription,
+                            fetchedAtMs = nowMs
+                        )
                     )
-                )
+                }
             }
         }
-        runCatching { steamLookupCache?.save(toPersist) }
+        if (toPersist.isNotEmpty()) {
+            runCatching { steamLookupCache?.save(toPersist) }
+        }
         result
     }
 
-    private fun lookupSteamAppId(normalizedTitle: String): Int? {
+    private fun lookupSteamAppId(normalizedTitle: String): SteamAppIdLookup {
         val searchUrl = steamSearchUrl.toHttpUrl().newBuilder()
             .addQueryParameter("term", normalizedTitle)
             .addQueryParameter("cc", "IT")
             .build()
 
-        val searchBody = executeGet(searchUrl.toString()) ?: return null
+        val searchBody = executeGet(searchUrl.toString()) ?: return SteamAppIdLookup.TransientError
         val searchItems = runCatching {
             json.decodeFromString<SteamStoreSearchResponse>(searchBody).items
-        }.getOrDefault(emptyList())
+        }.getOrElse { return SteamAppIdLookup.TransientError }
 
-        return searchItems.firstOrNull { item ->
+        val matchedId = searchItems.firstOrNull { item ->
             DealTitleNormalizer.matchesSteamTitle(item.name.orEmpty(), normalizedTitle)
         }?.id
+        return if (matchedId != null) SteamAppIdLookup.Found(matchedId) else SteamAppIdLookup.NotFound
     }
 
     private suspend fun fetchSteamBrowseItemsBatch(
@@ -782,6 +794,12 @@ class NintendoEshopClient(
             .readTimeout(15, TimeUnit.SECONDS)
             .build()
     }
+}
+
+private sealed interface SteamAppIdLookup {
+    data class Found(val appId: Int) : SteamAppIdLookup
+    data object NotFound : SteamAppIdLookup
+    data object TransientError : SteamAppIdLookup
 }
 
 private data class FetchBundle(

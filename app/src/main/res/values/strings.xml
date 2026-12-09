@@ -161,7 +161,7 @@
     <string name="settings_connected">Collegato</string>
     <string name="settings_not_connected">Non collegato</string>
     <string name="settings_models_row">Modelli per ogni attività</string>
-    <string name="settings_models_sub">Classifica, schede gioco, anima</string>
+    <string name="settings_models_sub">Classifica e anima</string>
     <string name="settings_models_auto">Automatico</string>
     <string name="settings_models_custom">Personalizzato</string>
     <string name="settings_rerank_now">Ricalcola la classifica ora</string>
@@ -169,6 +169,7 @@
     <string name="settings_widget_pin">Aggiungi alla schermata Home</string>
     <string name="settings_widget_platform">Piattaforma nel widget</string>
     <string name="settings_sync_auto">Aggiorna automaticamente</string>
+    <string name="settings_sync_time">Orario di aggiornamento</string>
     <string name="settings_updates_notify">Avvisami delle nuove versioni</string>
     <string name="settings_backup_export">Esporta backup JSON</string>
     <string name="settings_backup_import">Ripristina backup JSON</string>

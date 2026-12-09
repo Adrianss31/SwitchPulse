@@ -28,6 +28,8 @@ data class SwitchPulseBackup(
     val recommendationWeight: Int = 50,
     val forYouOnlyMode: Boolean = false,
     val syncIntervalHours: Int = 12,
+    val syncPreferredHour: Int = 8,
+    val syncPreferredMinute: Int = 0,
     val backgroundRerankPolicy: BackgroundRerankPolicy = BackgroundRerankPolicy.WIFI_ONLY
 )
 
@@ -61,6 +63,8 @@ object BackupManager {
             recommendationWeight = settings.recommendationWeight,
             forYouOnlyMode = settings.forYouOnlyMode,
             syncIntervalHours = settings.syncIntervalHours,
+            syncPreferredHour = settings.syncPreferredHour,
+            syncPreferredMinute = settings.syncPreferredMinute,
             backgroundRerankPolicy = settings.backgroundRerankPolicy
         )
         return json.encodeToString(payload)

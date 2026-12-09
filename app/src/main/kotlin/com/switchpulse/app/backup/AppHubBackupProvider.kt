@@ -374,11 +374,15 @@ class AppHubBackupProvider : ContentProvider() {
     }
 
     private fun checkpointWalDatabases(ctx: Context) {
+        // Checkpoint the live shared PulseDatabase connection first to avoid handle contention.
+        runCatching { SwitchPulseApp.containerFrom(ctx).database.checkpointWal() }
+
         val dbDir = File(dataRootDir(ctx), "databases")
         if (!dbDir.isDirectory) return
         dbDir.listFiles()?.forEach { file ->
             if (!file.isFile) return@forEach
             val name = file.name
+            if (name == "switchpulse.db") return@forEach
             if (name.endsWith("-wal") || name.endsWith("-shm") || name.endsWith("-journal")) return@forEach
             if (name.startsWith("androidx.work.workdb")) return@forEach
             if (!hasSqliteHeader(file)) return@forEach
@@ -412,8 +416,19 @@ class AppHubBackupProvider : ContentProvider() {
         }
 
         for (pkg in packages) {
-            val certs = getPackageSigningCertSha256s(pm, pkg)
-            if (certs.any { it == APPHUB_RELEASE_CERT_SHA256 }) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val trusted = runCatching {
+                    pm.hasSigningCertificate(
+                        pkg,
+                        APPHUB_RELEASE_CERT_BYTES,
+                        PackageManager.CERT_INPUT_SHA256,
+                    )
+                }.getOrDefault(false)
+                if (trusted) return
+            } else {
+                val certs = getPackageSigningCertSha256s(pm, pkg)
+                if (certs.any { it == APPHUB_RELEASE_CERT_SHA256 }) return
+            }
         }
 
         throw SecurityException("Unauthorized backup caller: ${packages.joinToString()}")
@@ -478,6 +493,9 @@ class AppHubBackupProvider : ContentProvider() {
         private const val PORTABLE_AI_KEYS_FILE = "apphub_portable_ai_keys.json"
         private const val APPHUB_RELEASE_CERT_SHA256 =
             "f23b8a1655c118054bae73beb0a6aad36b82370c4febdc063d4f720a05e447a4"
+        private val APPHUB_RELEASE_CERT_BYTES: ByteArray = ByteArray(APPHUB_RELEASE_CERT_SHA256.length / 2) { i ->
+            APPHUB_RELEASE_CERT_SHA256.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
         private val PRECOMPRESSED_EXTENSIONS = setOf(
             "mp4", "m4v", "mov", "mkv", "webm", "3gp", "avi",
             "mp3", "m4a", "m4b", "ogg", "opus", "aac", "flac", "wav",

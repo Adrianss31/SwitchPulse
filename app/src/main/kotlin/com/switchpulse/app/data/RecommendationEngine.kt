@@ -97,7 +97,7 @@ object RecommendationEngine {
             settings.recommendationWeight.coerceIn(0, 100) / 100.0
         }
 
-        if ((positiveGames.isEmpty() && negativeGames.isEmpty() && settings.userTastePrompt.isBlank()) || weightRatio <= 0.0) {
+        if ((positiveGames.isEmpty() && negativeGames.isEmpty() && settings.userTastePrompt.isBlank() && settings.gamerSoulProfile == null) || weightRatio <= 0.0) {
             return deals.map { deal ->
                 deal.copy(
                     personalScore = deal.hotScore,
@@ -374,25 +374,19 @@ object RecommendationEngine {
         positive: Boolean
     ): String? {
         val match = closestAnchor(vectors, dealFeatures) ?: return null
-        val anchor = match.first
         val sharedLabels = match.second
-        val shortAnchorTitle = anchor.title
-            .replace(Regex("\\s*[–\\-]\\s*Nintendo Switch.*$", RegexOption.IGNORE_CASE), "")
-            .take(22)
-            .trim()
 
         return if (positive) {
             if (sharedLabels.isNotEmpty()) {
-                "Simile a $shortAnchorTitle · ${sharedLabels.joinToString(", ")}"
+                "In linea coi tuoi gusti · ${sharedLabels.joinToString(", ")}"
             } else {
-                "Affine a $shortAnchorTitle"
+                "Affine al tuo profilo"
             }
         } else {
-            val stars = anchor.rating?.let { " (${it}★)" }.orEmpty()
             if (sharedLabels.isNotEmpty()) {
-                "Poco affine: ricorda $shortAnchorTitle$stars · ${sharedLabels.joinToString(", ")}"
+                "Poco in linea · ${sharedLabels.joinToString(", ")}"
             } else {
-                "Sconsigliato: vicino a $shortAnchorTitle$stars"
+                "Poco affine al tuo profilo"
             }
         }
     }

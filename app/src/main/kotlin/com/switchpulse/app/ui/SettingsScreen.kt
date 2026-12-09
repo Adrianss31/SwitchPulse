@@ -1,5 +1,6 @@
 package com.switchpulse.app.ui
 
+import android.app.TimePickerDialog
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
@@ -91,6 +92,7 @@ import com.switchpulse.app.ui.theme.SpType
 import com.switchpulse.app.update.ReleaseInfo
 import com.switchpulse.app.widget.CarouselWidgetReceiver
 import com.switchpulse.app.widget.TopCoverWidgetReceiver
+import com.switchpulse.app.worker.SyncScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.io.File
@@ -123,13 +125,13 @@ fun SettingsScreen(
     onSaveProviderApiKey: (AiProvider, String) -> Unit,
     onTestProviderConnection: (AiProvider, String) -> Unit,
     onSelectRerankTarget: (AiProvider, String) -> Unit,
-    onSelectInsightsTarget: (AiProvider, String) -> Unit,
     onSelectSoulTarget: (AiProvider, String) -> Unit,
     onRefreshModels: (AiProvider?) -> Unit,
     onRerankWithGeminiNow: () -> Unit,
     onBackgroundRerankPolicyChange: (BackgroundRerankPolicy) -> Unit,
     onWidgetPlatformFilterChange: (PlatformFilter) -> Unit,
     onSyncIntervalChange: (Int) -> Unit,
+    onSyncPreferredTimeChange: (Int, Int) -> Unit,
     onAutoCheckUpdatesChange: (Boolean) -> Unit,
     onCheckUpdates: () -> Unit,
     onDownloadAndInstall: (ReleaseInfo) -> Unit,
@@ -342,6 +344,30 @@ fun SettingsScreen(
                 subtitle = formatLastSyncDetail(state.settings.lastSyncEpochMs),
                 value = "Ogni ${state.settings.syncIntervalHours} h",
                 onClick = { showSyncIntervalSheet = true }
+            )
+
+            SettingsRow(
+                title = stringResource(R.string.settings_sync_time),
+                subtitle = SyncScheduler.formatScheduleSummary(
+                    state.settings.syncIntervalHours,
+                    state.settings.syncPreferredHour,
+                    state.settings.syncPreferredMinute
+                ),
+                value = SyncScheduler.formatTime(
+                    state.settings.syncPreferredHour,
+                    state.settings.syncPreferredMinute
+                ),
+                onClick = {
+                    TimePickerDialog(
+                        context,
+                        { _, hourOfDay, minute ->
+                            onSyncPreferredTimeChange(hourOfDay, minute)
+                        },
+                        state.settings.syncPreferredHour,
+                        state.settings.syncPreferredMinute,
+                        true
+                    ).show()
+                }
             )
 
             // Group 4: App & Backup

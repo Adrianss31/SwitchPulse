@@ -887,9 +887,8 @@ fun GameDetailScreen(
                                 barColor = c.starOff
                             )
                             if (breakdown.sharedPositiveLabels.isNotEmpty()) {
-                                val anchorPart = breakdown.closestLikedTitle?.let { " ($it)" }.orEmpty()
                                 Text(
-                                    text = "Tratti in comune$anchorPart: ${breakdown.sharedPositiveLabels.joinToString(", ")}",
+                                    text = "Tratti in linea col tuo profilo: ${breakdown.sharedPositiveLabels.joinToString(", ")}",
                                     style = SpType.caption,
                                     color = c.muted
                                 )

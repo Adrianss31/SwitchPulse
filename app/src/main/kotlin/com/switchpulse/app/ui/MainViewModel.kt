@@ -18,14 +18,17 @@ import com.switchpulse.app.data.model.GameDetailModel
 import com.switchpulse.app.data.model.GameExternalInsights
 import com.switchpulse.app.data.model.LikedGame
 import com.switchpulse.app.data.model.PlatformFilter
+import com.switchpulse.app.data.remote.GeminiReranker
 import com.switchpulse.app.update.InstallLaunchResult
 import com.switchpulse.app.update.ReleaseInfo
 import com.switchpulse.app.update.UpdateCheckResult
 import com.switchpulse.app.worker.SyncScheduler
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -100,6 +103,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = container.repository
     private val updater = container.updater
     private var profileSearchJob: Job? = null
+    private var lastAutoFillAiKey: String? = null
 
     private val transientState = MutableStateFlow(TransientUiState())
 
@@ -194,6 +198,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     settings.configuredProviders().any { settings.availableModelsFor(it).isEmpty() })
             if (needsInitialModels) {
                 refreshAvailableModels(silent = true)
+            }
+        }
+
+        // Automatically complete missing AI scores when visible Top-30 deals shift (e.g. after hiding/owning/filtering).
+        viewModelScope.launch {
+            uiState.collectLatest { state ->
+                if (state.isRefreshing || state.deals.isEmpty()) return@collectLatest
+                val settings = state.settings
+                val rerankKey = settings.apiKeyFor(settings.rerankTarget.provider)
+                val hasTaste = settings.gamerSoulProfile != null ||
+                    settings.likedGames.any { it.isPositiveRating || it.isNegativeRating } ||
+                    settings.userTastePrompt.isNotBlank()
+                if (rerankKey.isBlank() || !hasTaste || (settings.recommendationWeight <= 0 && !settings.forYouOnlyMode)) {
+                    return@collectLatest
+                }
+                val missingIds = state.deals
+                    .filter { it.aiAffinityScore == null && it.id !in state.skippedAiDealIds }
+                    .map { it.id }
+                if (missingIds.isEmpty()) return@collectLatest
+
+                val profileSig = GeminiReranker.computeProfileSignature(
+                    modelId = settings.rerankTarget.modelId,
+                    likedGames = settings.likedGames,
+                    userTastePrompt = settings.userTastePrompt,
+                    provider = settings.rerankTarget.provider,
+                    gamerSoulProfile = settings.gamerSoulProfile
+                )
+                val attemptKey = "$profileSig:${missingIds.sorted().joinToString(",")}"
+                if (attemptKey == lastAutoFillAiKey) return@collectLatest
+
+                delay(1_500L)
+                if (transientState.value.isRefreshing) return@collectLatest
+                lastAutoFillAiKey = attemptKey
+                repository.rerankMissingVisibleDeals(state.deals)
             }
         }
     }
@@ -362,8 +400,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setSyncInterval(hours: Int) {
         viewModelScope.launch {
             repository.preferences.updateSyncIntervalHours(hours)
-            SyncScheduler.schedulePeriodic(appContext, hours)
-            transientState.update { it.copy(statusMessage = "Aggiornamento automatico impostato ogni ${hours}h") }
+            val s = repository.preferences.getSettings()
+            SyncScheduler.schedulePeriodic(
+                context = appContext,
+                intervalHours = hours,
+                preferredHour = s.syncPreferredHour,
+                preferredMinute = s.syncPreferredMinute,
+                replaceExisting = true
+            )
+            val summary = SyncScheduler.formatScheduleSummary(hours, s.syncPreferredHour, s.syncPreferredMinute)
+            transientState.update { it.copy(statusMessage = "Aggiornamento automatico: $summary") }
+        }
+    }
+
+    fun setSyncPreferredTime(hour: Int, minute: Int) {
+        viewModelScope.launch {
+            repository.preferences.updateSyncPreferredTime(hour, minute)
+            val s = repository.preferences.getSettings()
+            SyncScheduler.schedulePeriodic(
+                context = appContext,
+                intervalHours = s.syncIntervalHours,
+                preferredHour = hour,
+                preferredMinute = minute,
+                replaceExisting = true
+            )
+            val summary = SyncScheduler.formatScheduleSummary(s.syncIntervalHours, hour, minute)
+            transientState.update { it.copy(statusMessage = "Aggiornamento pianificato: $summary") }
         }
     }
 
@@ -377,6 +439,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun unhideDeal(dealId: String) {
         viewModelScope.launch {
             repository.preferences.unhideDeal(dealId)
+            repository.notifyWidgetChanged()
+        }
+    }
+
+    fun upsertLibraryGame(game: LikedGame, statusMessage: String? = null) {
+        viewModelScope.launch {
+            repository.preferences.upsertLibraryGame(game)
+            if (!statusMessage.isNullOrBlank()) {
+                transientState.update { it.copy(statusMessage = statusMessage) }
+            }
             repository.notifyWidgetChanged()
         }
     }
@@ -540,18 +612,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             transientState.update {
                 it.copy(
                     statusMessage = "Classifica: ${provider.shortLabel} · $modelId",
-                    geminiTestResult = null
-                )
-            }
-        }
-    }
-
-    fun setInsightsTarget(provider: AiProvider, modelId: String) {
-        viewModelScope.launch {
-            repository.preferences.updateInsightsTarget(provider, modelId)
-            transientState.update {
-                it.copy(
-                    statusMessage = "Schede gioco: ${provider.shortLabel} · $modelId",
                     geminiTestResult = null
                 )
             }
@@ -810,6 +870,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             BackupManager.decodeFromJson(rawJson).fold(
                 onSuccess = { backup ->
                     repository.preferences.importBackup(backup)
+                    SyncScheduler.schedulePeriodic(
+                        context = appContext,
+                        intervalHours = backup.syncIntervalHours,
+                        preferredHour = backup.syncPreferredHour,
+                        preferredMinute = backup.syncPreferredMinute,
+                        replaceExisting = true
+                    )
                     repository.notifyWidgetChanged()
                     transientState.update {
                         it.copy(statusMessage = "Backup ripristinato (${backup.likedGames.size} titoli in libreria)")

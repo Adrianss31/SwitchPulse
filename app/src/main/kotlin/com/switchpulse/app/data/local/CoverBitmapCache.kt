@@ -4,6 +4,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -38,26 +43,33 @@ class CoverBitmapCache(
         }
         pruneUnused(activeFilenames)
 
-        deals.forEachIndexed { index, (id, url) ->
-            if (!url.isNullOrBlank()) {
-                val heroTarget = if (index == 0) coverFile(id, Kind.HERO) else null
-                val thumbTarget = if (index in 1..4) coverFile(id, Kind.THUMB) else null
-                val mainTarget = coverFile(id, Kind.TALL_MAIN)
-                val sideTarget = coverFile(id, Kind.TALL_SIDE)
-                val needsFetch = (heroTarget != null && !heroTarget.exists()) ||
-                    (thumbTarget != null && !thumbTarget.exists()) ||
-                    !mainTarget.exists() ||
-                    !sideTarget.exists()
-                if (needsFetch) {
-                    downloadAndPrepareVariants(
-                        url = url,
-                        heroTarget = heroTarget,
-                        thumbTarget = thumbTarget,
-                        mainTarget = mainTarget,
-                        sideTarget = sideTarget
-                    )
+        val semaphore = Semaphore(4)
+        coroutineScope {
+            deals.mapIndexed { index, (id, url) ->
+                async(Dispatchers.IO) {
+                    if (!url.isNullOrBlank()) {
+                        val heroTarget = if (index == 0) coverFile(id, Kind.HERO) else null
+                        val thumbTarget = if (index in 1..4) coverFile(id, Kind.THUMB) else null
+                        val mainTarget = coverFile(id, Kind.TALL_MAIN)
+                        val sideTarget = coverFile(id, Kind.TALL_SIDE)
+                        val needsFetch = (heroTarget != null && !heroTarget.exists()) ||
+                            (thumbTarget != null && !thumbTarget.exists()) ||
+                            !mainTarget.exists() ||
+                            !sideTarget.exists()
+                        if (needsFetch) {
+                            semaphore.withPermit {
+                                downloadAndPrepareVariants(
+                                    url = url,
+                                    heroTarget = heroTarget,
+                                    thumbTarget = thumbTarget,
+                                    mainTarget = mainTarget,
+                                    sideTarget = sideTarget
+                                )
+                            }
+                        }
+                    }
                 }
-            }
+            }.awaitAll()
         }
         enforceSizeBudget(maxTotalBytes = MAX_CACHE_BYTES)
     }

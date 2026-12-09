@@ -53,6 +53,7 @@ class PreferencesStore(
     }
 
     private val migrationMutex = Mutex()
+    private val libraryMutex = Mutex()
     @Volatile
     private var migrated = false
 
@@ -94,7 +95,6 @@ class PreferencesStore(
         val deepSeekModels = readModelsList(prefs[KEY_AVAILABLE_DEEPSEEK_MODELS_JSON])
 
         val rerankProv = AiProvider.fromId(prefs[KEY_RERANK_PROVIDER])
-        val insightsProv = AiProvider.fromId(prefs[KEY_INSIGHTS_PROVIDER])
         val soulProv = AiProvider.fromId(prefs[KEY_SOUL_PROVIDER])
 
         FilterSettings(
@@ -106,6 +106,8 @@ class PreferencesStore(
             expiringSoonOnly = prefs[KEY_EXPIRING_SOON_ONLY] ?: false,
             previousFeedOrder = previousFeedOrder,
             syncIntervalHours = prefs[KEY_SYNC_INTERVAL_HOURS] ?: 12,
+            syncPreferredHour = (prefs[KEY_SYNC_PREFERRED_HOUR] ?: 8).coerceIn(0, 23),
+            syncPreferredMinute = (prefs[KEY_SYNC_PREFERRED_MINUTE] ?: 0).coerceIn(0, 59),
             backgroundRerankPolicy = BackgroundRerankPolicy.fromName(prefs[KEY_BACKGROUND_RERANK_POLICY]),
             blacklistIds = prefs[KEY_BLACKLIST_IDS] ?: emptySet(),
             blacklistTitles = titlesMap,
@@ -120,11 +122,6 @@ class PreferencesStore(
                 provider = rerankProv,
                 modelId = prefs[KEY_GEMINI_MODEL_RERANK]?.takeIf { it.isNotBlank() }
                     ?: GeminiModels.defaultModelFor(rerankProv)
-            ),
-            insightsTarget = AiTaskTarget(
-                provider = insightsProv,
-                modelId = prefs[KEY_GEMINI_MODEL_INSIGHTS]?.takeIf { it.isNotBlank() }
-                    ?: GeminiModels.defaultModelFor(insightsProv)
             ),
             soulTarget = AiTaskTarget(
                 provider = soulProv,
@@ -276,6 +273,13 @@ class PreferencesStore(
         context.dataStore.edit { it[KEY_SYNC_INTERVAL_HOURS] = hours }
     }
 
+    suspend fun updateSyncPreferredTime(hour: Int, minute: Int) {
+        context.dataStore.edit {
+            it[KEY_SYNC_PREFERRED_HOUR] = hour.coerceIn(0, 23)
+            it[KEY_SYNC_PREFERRED_MINUTE] = minute.coerceIn(0, 59)
+        }
+    }
+
     suspend fun updateBackgroundRerankPolicy(policy: BackgroundRerankPolicy) {
         context.dataStore.edit { it[KEY_BACKGROUND_RERANK_POLICY] = policy.name }
     }
@@ -365,10 +369,27 @@ class PreferencesStore(
         }
     }
 
+    suspend fun upsertLibraryGame(game: LikedGame) {
+        val cleanRating = game.rating?.coerceIn(1, 5)
+        val cleanNote = game.userNote?.trim()?.take(240)?.takeIf { it.isNotEmpty() }
+        val cleanTarget = game.targetPriceEur?.takeIf { it > 0.0 }
+        mutateLibraryGame(game) { existing ->
+            val resolved = mergeGameMetadata(existing, game).copy(
+                rating = cleanRating,
+                isOwned = game.isOwned,
+                userNote = cleanNote,
+                targetPriceEur = cleanTarget
+            )
+            if (isEmptyLibraryRecord(resolved)) null else resolved
+        }
+    }
+
     suspend fun removeLikedGame(gameId: String) {
         migrateLegacyDataIfNeeded()
-        val updated = database.getLibraryGames().filterNot { it.id == gameId }
-        database.saveLibraryGames(updated)
+        libraryMutex.withLock {
+            val updated = database.getLibraryGames().filterNot { it.id == gameId }
+            database.saveLibraryGames(updated)
+        }
         context.dataStore.edit { it[KEY_GEMINI_SIGNATURE] = "" }
     }
 
@@ -380,24 +401,27 @@ class PreferencesStore(
         transform: (LikedGame?) -> LikedGame?
     ) {
         migrateLegacyDataIfNeeded()
-        val current = database.getLibraryGames().toMutableList()
-        val targetNorm = DealTitleNormalizer.normalize(candidate.title)
-        val existingIdx = current.indexOfFirst {
-            it.id == candidate.id || DealTitleNormalizer.normalize(it.title) == targetNorm
-        }
-        val existing = existingIdx.takeIf { it >= 0 }?.let { current[it] }
-        val updated = transform(existing)
+        var aiRelevantChanged = false
+        libraryMutex.withLock {
+            val current = database.getLibraryGames().toMutableList()
+            val targetNorm = DealTitleNormalizer.normalize(candidate.title)
+            val existingIdx = current.indexOfFirst {
+                it.id == candidate.id || DealTitleNormalizer.normalize(it.title) == targetNorm
+            }
+            val existing = existingIdx.takeIf { it >= 0 }?.let { current[it] }
+            val updated = transform(existing)
 
-        if (existingIdx >= 0) {
-            current.removeAt(existingIdx)
+            if (existingIdx >= 0) {
+                current.removeAt(existingIdx)
+            }
+            if (updated != null) {
+                current.add(0, updated)
+            }
+            database.saveLibraryGames(current)
+            aiRelevantChanged = existing?.rating != updated?.rating ||
+                existing?.userNote != updated?.userNote ||
+                existing?.isOwned != updated?.isOwned
         }
-        if (updated != null) {
-            current.add(0, updated)
-        }
-        database.saveLibraryGames(current)
-        val aiRelevantChanged = existing?.rating != updated?.rating ||
-            existing?.userNote != updated?.userNote ||
-            existing?.isOwned != updated?.isOwned
         if (aiRelevantChanged) {
             context.dataStore.edit { prefs -> prefs[KEY_GEMINI_SIGNATURE] = "" }
         }
@@ -473,8 +497,6 @@ class PreferencesStore(
                 if (!hadOtherKeys) {
                     prefs[KEY_RERANK_PROVIDER] = provider.id
                     prefs[KEY_GEMINI_MODEL_RERANK] = GeminiModels.defaultModelFor(provider, forSoul = false)
-                    prefs[KEY_INSIGHTS_PROVIDER] = provider.id
-                    prefs[KEY_GEMINI_MODEL_INSIGHTS] = GeminiModels.defaultModelFor(provider, forSoul = false)
                     prefs[KEY_SOUL_PROVIDER] = provider.id
                     prefs[KEY_GEMINI_MODEL_SOUL] = GeminiModels.defaultModelFor(provider, forSoul = true)
                 }
@@ -499,14 +521,6 @@ class PreferencesStore(
             it[KEY_GEMINI_MODEL_RERANK] = clean
             it[KEY_GEMINI_MODEL] = clean
             it[KEY_GEMINI_SIGNATURE] = ""
-        }
-    }
-
-    suspend fun updateInsightsTarget(provider: AiProvider, modelId: String) {
-        val clean = modelId.trim().ifBlank { GeminiModels.defaultModelFor(provider) }
-        context.dataStore.edit {
-            it[KEY_INSIGHTS_PROVIDER] = provider.id
-            it[KEY_GEMINI_MODEL_INSIGHTS] = clean
         }
     }
 
@@ -626,29 +640,37 @@ class PreferencesStore(
         database.saveCachedInsight(insight)
     }
 
-    suspend fun isGroundingBlocked(keyFingerprint: String, nowMs: Long = System.currentTimeMillis()): Boolean {
-        val raw = context.dataStore.data.first()[KEY_GROUNDING_BLOCKED_JSON].orEmpty()
-        if (raw.isBlank()) return false
-        val map = runCatching { json.decodeFromString<Map<String, Long>>(raw) }.getOrDefault(emptyMap())
-        val until = map[keyFingerprint] ?: return false
-        return nowMs < until
+    suspend fun getNotifiedPriceAlerts(): Map<String, Double> {
+        val raw = context.dataStore.data.first()[KEY_NOTIFIED_PRICE_ALERTS_JSON].orEmpty()
+        if (raw.isBlank()) return emptyMap()
+        return runCatching { json.decodeFromString<Map<String, Double>>(raw) }.getOrDefault(emptyMap())
     }
 
-    suspend fun markGroundingBlocked(keyFingerprint: String, blockedUntilMs: Long) {
+    suspend fun saveNotifiedPriceAlerts(notifiedByDealId: Map<String, Double>) {
         context.dataStore.edit { prefs ->
-            val raw = prefs[KEY_GROUNDING_BLOCKED_JSON].orEmpty()
-            val map = runCatching {
-                if (raw.isBlank()) mutableMapOf()
-                else json.decodeFromString<Map<String, Long>>(raw).toMutableMap()
-            }.getOrDefault(mutableMapOf())
-            map[keyFingerprint] = blockedUntilMs
-            prefs[KEY_GROUNDING_BLOCKED_JSON] = json.encodeToString(map)
+            prefs[KEY_NOTIFIED_PRICE_ALERTS_JSON] = json.encodeToString(notifiedByDealId)
         }
+    }
+
+    suspend fun getLastNotifiedUpdateTag(): String =
+        context.dataStore.data.first()[KEY_LAST_NOTIFIED_UPDATE_TAG].orEmpty()
+
+    suspend fun saveLastNotifiedUpdateTag(tagName: String) {
+        context.dataStore.edit { it[KEY_LAST_NOTIFIED_UPDATE_TAG] = tagName.trim() }
+    }
+
+    suspend fun hasRequestedNotificationPermission(): Boolean =
+        context.dataStore.data.first()[KEY_NOTIF_PERM_REQUESTED] == true
+
+    suspend fun markNotificationPermissionRequested() {
+        context.dataStore.edit { it[KEY_NOTIF_PERM_REQUESTED] = true }
     }
 
     suspend fun importBackup(backup: SwitchPulseBackup) {
         migrateLegacyDataIfNeeded()
-        database.saveLibraryGames(backup.likedGames)
+        libraryMutex.withLock {
+            database.saveLibraryGames(backup.likedGames)
+        }
         context.dataStore.edit { prefs ->
             prefs[KEY_USER_TASTE_PROMPT] = backup.userTastePrompt.trim().take(600)
             if (backup.gamerSoulProfile != null) {
@@ -667,6 +689,8 @@ class PreferencesStore(
             prefs[KEY_RECOMMENDATION_WEIGHT] = backup.recommendationWeight.coerceIn(0, 100)
             prefs[KEY_FOR_YOU_MODE] = backup.forYouOnlyMode
             prefs[KEY_SYNC_INTERVAL_HOURS] = backup.syncIntervalHours.coerceAtLeast(1)
+            prefs[KEY_SYNC_PREFERRED_HOUR] = backup.syncPreferredHour.coerceIn(0, 23)
+            prefs[KEY_SYNC_PREFERRED_MINUTE] = backup.syncPreferredMinute.coerceIn(0, 59)
             prefs[KEY_BACKGROUND_RERANK_POLICY] = backup.backgroundRerankPolicy.name
             prefs[KEY_GEMINI_SIGNATURE] = ""
         }
@@ -705,6 +729,8 @@ class PreferencesStore(
         private val KEY_APP_PLATFORM = stringPreferencesKey("app_platform")
         private val KEY_WIDGET_PLATFORM = stringPreferencesKey("widget_platform")
         private val KEY_SYNC_INTERVAL_HOURS = intPreferencesKey("sync_interval_hours")
+        private val KEY_SYNC_PREFERRED_HOUR = intPreferencesKey("sync_preferred_hour")
+        private val KEY_SYNC_PREFERRED_MINUTE = intPreferencesKey("sync_preferred_minute")
         private val KEY_BACKGROUND_RERANK_POLICY = stringPreferencesKey("background_rerank_policy")
         private val KEY_BLACKLIST_IDS = stringSetPreferencesKey("blacklist_ids")
         private val KEY_BLACKLIST_TITLES = stringPreferencesKey("blacklist_titles_json")
@@ -716,10 +742,8 @@ class PreferencesStore(
         private val KEY_DEEPSEEK_API_KEY = stringPreferencesKey("deepseek_api_key")
         private val KEY_GEMINI_MODEL = stringPreferencesKey("gemini_model")
         private val KEY_RERANK_PROVIDER = stringPreferencesKey("rerank_provider")
-        private val KEY_INSIGHTS_PROVIDER = stringPreferencesKey("insights_provider")
         private val KEY_SOUL_PROVIDER = stringPreferencesKey("soul_provider")
         private val KEY_GEMINI_MODEL_RERANK = stringPreferencesKey("gemini_model_rerank")
-        private val KEY_GEMINI_MODEL_INSIGHTS = stringPreferencesKey("gemini_model_insights")
         private val KEY_GEMINI_MODEL_SOUL = stringPreferencesKey("gemini_model_soul")
         private val KEY_AVAILABLE_GEMINI_MODELS_JSON = stringPreferencesKey("available_gemini_models_json")
         private val KEY_AVAILABLE_OPENROUTER_MODELS_JSON = stringPreferencesKey("available_openrouter_models_json")
@@ -733,7 +757,9 @@ class PreferencesStore(
         private val KEY_DISCOVERY_HISTORY_JSON = stringPreferencesKey("discovery_history_json")
         private val KEY_DISMISSED_DISCOVERY_JSON = stringPreferencesKey("dismissed_discovery_json")
         private val KEY_INSIGHTS_CACHE_JSON = stringPreferencesKey("insights_cache_json")
-        private val KEY_GROUNDING_BLOCKED_JSON = stringPreferencesKey("grounding_blocked_json")
+        private val KEY_NOTIFIED_PRICE_ALERTS_JSON = stringPreferencesKey("notified_price_alerts_json")
+        private val KEY_LAST_NOTIFIED_UPDATE_TAG = stringPreferencesKey("last_notified_update_tag")
+        private val KEY_NOTIF_PERM_REQUESTED = booleanPreferencesKey("notif_perm_requested")
         private val KEY_GITHUB_REPO = stringPreferencesKey("github_repo")
         private val KEY_AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         private val KEY_LAST_SYNC_MS = longPreferencesKey("last_sync_ms")

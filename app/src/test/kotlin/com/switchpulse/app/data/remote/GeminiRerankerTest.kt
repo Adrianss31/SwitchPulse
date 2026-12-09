@@ -1,6 +1,7 @@
 package com.switchpulse.app.data.remote
 
 import com.switchpulse.app.data.model.Deal
+import com.switchpulse.app.data.model.GamerSoulProfile
 import com.switchpulse.app.data.model.LikedGame
 import com.switchpulse.app.data.model.Platform
 import kotlinx.coroutines.runBlocking
@@ -289,5 +290,86 @@ class GeminiRerankerTest {
         assertEquals(82.0, outcome.scores.getValue("20").score, 0.001)
         assertTrue(outcome.statusSummary.contains("25/25 offerte analizzate"))
         assertEquals(3, server.requestCount)
+    }
+
+    @Test
+    fun `rerank with GamerSoulProfile evaluates against Soul and omits library titles`() = runBlocking {
+        val body = """
+            {
+              "candidates": [
+                {
+                  "content": {
+                    "parts": [
+                      {
+                        "text": "[{\"id\":\"301\",\"score\":92,\"badge\":\"Esplorazione densa e precisa\",\"analysis\":\"Combattimento rigoroso e level design interconnesso di altissima qualità. Perfetto per chi cerca sfida equa e scoperta senza dispersione.\"}]"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(body))
+
+        val soul = GamerSoulProfile(
+            archetypeTitle = "Esploratore Metodico",
+            soulSummary = "Cerca sistemi di gioco puliti, sfida leale e atmosfere curate.",
+            corePillars = listOf("Controlli precisi", "Esplorazione densa"),
+            redFlags = listOf("Grinding ripetitivo", "Dialoghi interminabili")
+        )
+
+        val reranker = GeminiReranker(
+            httpClient = OkHttpClient(),
+            endpointBaseUrl = server.url("/v1beta/models/gemini-4-hydrogen:generateContent").toString()
+        )
+        val outcome = reranker.rerank(
+            apiKey = "AIzaTestKey",
+            likedGames = sampleRatedGames(),
+            candidates = listOf(sampleDeal()),
+            modelId = GeminiModels.HYDROGEN,
+            gamerSoulProfile = soul
+        )
+
+        val requestJson = server.takeRequest().body.readUtf8()
+        assertTrue(requestJson.contains("Esploratore Metodico"))
+        assertTrue(requestJson.contains("Controlli precisi"))
+        assertTrue(requestJson.contains("Grinding ripetitivo"))
+        assertTrue(requestJson.contains("DIVIETO ASSOLUTO"))
+        assertFalse(requestJson.contains("Ori and the Blind Forest"))
+        assertFalse(requestJson.contains("Kart 99"))
+        assertFalse(outcome.isError)
+        assertEquals(92.0, outcome.scores.getValue("301").score, 0.001)
+    }
+
+    @Test
+    fun `rerank fails fast on HTTP 401 without wasting subsequent batches and testKey omits JSON mode`() = runBlocking {
+        server.enqueue(
+            MockResponse().setResponseCode(401).setBody("""{"error":{"code":401,"message":"Invalid key"}}""")
+        )
+        val candidates = (1..25).map { idx ->
+            sampleDeal(id = idx.toString()).copy(title = "Game $idx", popularityRank = idx)
+        }
+        val reranker = GeminiReranker(
+            httpClient = OkHttpClient(),
+            endpointBaseUrl = server.url("/v1beta/models/gemini-3.5-flash-lite:generateContent").toString()
+        )
+        val outcome = reranker.rerank(
+            apiKey = "bad-key",
+            likedGames = sampleRatedGames(),
+            candidates = candidates,
+            modelId = GeminiModels.FLASH_LITE
+        )
+        assertTrue(outcome.isError)
+        assertEquals(1, server.requestCount)
+        server.takeRequest()
+
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody("""{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}""")
+        )
+        val ping = reranker.testKey(apiKey = "AIzaTestKey", modelId = GeminiModels.HYDROGEN)
+        assertTrue(ping.isSuccess)
+        val pingReq = server.takeRequest().body.readUtf8()
+        assertFalse(pingReq.contains("\"responseMimeType\":\"application/json\""))
+        assertFalse(pingReq.contains("\"thinkingConfig\""))
     }
 }

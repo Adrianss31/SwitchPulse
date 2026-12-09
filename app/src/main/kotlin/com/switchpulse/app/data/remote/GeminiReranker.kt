@@ -3,6 +3,7 @@ package com.switchpulse.app.data.remote
 import com.switchpulse.app.data.model.AiProvider
 import com.switchpulse.app.data.model.AiTaskTarget
 import com.switchpulse.app.data.model.Deal
+import com.switchpulse.app.data.model.GamerSoulProfile
 import com.switchpulse.app.data.model.GeminiModelInfo
 import com.switchpulse.app.data.model.LikedGame
 import kotlinx.coroutines.Dispatchers
@@ -178,12 +179,14 @@ class GeminiReranker(
         modelId: String,
         likedGames: List<LikedGame>,
         userTastePrompt: String = "",
-        provider: AiProvider = AiProvider.GEMINI
+        provider: AiProvider = AiProvider.GEMINI,
+        gamerSoulProfile: GamerSoulProfile? = null
     ): String = Companion.computeProfileSignature(
         modelId = modelId,
         likedGames = likedGames,
         userTastePrompt = userTastePrompt,
-        provider = provider
+        provider = provider,
+        gamerSoulProfile = gamerSoulProfile
     )
 
     fun computeSignature(
@@ -191,19 +194,20 @@ class GeminiReranker(
         likedGames: List<LikedGame>,
         candidates: List<Deal>,
         userTastePrompt: String = "",
-        provider: AiProvider = AiProvider.GEMINI
+        provider: AiProvider = AiProvider.GEMINI,
+        gamerSoulProfile: GamerSoulProfile? = null
     ): String {
-        val librarySig = likedGames
-            .filter { it.rating != null || !it.userNote.isNullOrBlank() || it.isOwned }
-            .sortedBy { it.id }
-            .joinToString("|") {
-                "${it.id}:${it.rating ?: 0}:${if (it.isOwned) 1 else 0}:${it.userNote.orEmpty().trim()}"
-            }
+        val profileSig = computeProfileSignature(
+            modelId = modelId,
+            likedGames = likedGames,
+            userTastePrompt = userTastePrompt,
+            provider = provider,
+            gamerSoulProfile = gamerSoulProfile
+        )
         val candSig = candidates
             .take(MAX_CANDIDATES)
             .joinToString(",") { it.id }
-        val promptSig = userTastePrompt.trim()
-        val raw = "${provider.id}:$modelId#$librarySig#$promptSig#$candSig"
+        val raw = "$profileSig#$candSig"
         val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
         return digest.joinToString("") { "%02x".format(it) }.take(24)
     }
@@ -214,7 +218,8 @@ class GeminiReranker(
         candidates: List<Deal>,
         modelId: String = GeminiModels.FLASH_LITE,
         userTastePrompt: String = "",
-        provider: AiProvider = AiProvider.GEMINI
+        provider: AiProvider = AiProvider.GEMINI,
+        gamerSoulProfile: GamerSoulProfile? = null
     ): GeminiRerankOutcome = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         val effectiveModel = modelId.trim().ifBlank { GeminiModels.defaultModelFor(provider) }
@@ -228,10 +233,10 @@ class GeminiReranker(
                 isError = false
             )
         }
-        if (rated.isEmpty() && cleanTastePrompt.isBlank()) {
+        if (gamerSoulProfile == null && rated.isEmpty() && cleanTastePrompt.isBlank()) {
             return@withContext GeminiRerankOutcome(
                 scores = emptyMap(),
-                statusSummary = "Chiave salvata (${provider.shortLabel} · $effectiveModel) · vota un gioco o scrivi le tue preferenze",
+                statusSummary = "Chiave salvata (${provider.shortLabel} · $effectiveModel) · genera la tua Anima o vota un gioco",
                 isError = false
             )
         }
@@ -253,7 +258,8 @@ class GeminiReranker(
             val prompt = buildPrompt(
                 likedGames = likedGames,
                 candidates = batch,
-                userTastePrompt = cleanTastePrompt
+                userTastePrompt = cleanTastePrompt,
+                gamerSoulProfile = gamerSoulProfile
             )
             when (
                 val result = aiClient.generate(
@@ -269,6 +275,9 @@ class GeminiReranker(
             ) {
                 is AiCallResult.Failure -> {
                     lastError = result.message
+                    if (result.httpCode == 401 || result.httpCode == 403 || result.httpCode == 429) {
+                        break
+                    }
                 }
                 is AiCallResult.Success -> {
                     val parsed = parseModelScores(result.text)
@@ -287,7 +296,8 @@ class GeminiReranker(
             val recoveryPrompt = buildPrompt(
                 likedGames = likedGames,
                 candidates = missingPrimary.take(BATCH_SIZE),
-                userTastePrompt = cleanTastePrompt
+                userTastePrompt = cleanTastePrompt,
+                gamerSoulProfile = gamerSoulProfile
             )
             when (
                 val recovery = aiClient.generate(
@@ -367,13 +377,6 @@ class GeminiReranker(
         }.getOrDefault(emptyMap())
     }
 
-    private fun extractErrorMessage(rawBody: String): String {
-        val decoded = runCatching {
-            json.decodeFromString<GeminiErrorEnvelope>(rawBody).error?.message
-        }.getOrNull()
-        return decoded?.take(300).orEmpty()
-    }
-
     private fun extractJsonArray(text: String): String? {
         val start = text.indexOf('[')
         val end = text.lastIndexOf(']')
@@ -391,21 +394,51 @@ class GeminiReranker(
     private fun buildPrompt(
         likedGames: List<LikedGame>,
         candidates: List<Deal>,
-        userTastePrompt: String
+        userTastePrompt: String,
+        gamerSoulProfile: GamerSoulProfile? = null
     ): String {
-        val positives = likedGames.filter { it.isPositiveRating }.sortedByDescending { it.rating ?: 0 }.take(15)
-        val negatives = likedGames.filter { it.isNegativeRating }.sortedBy { it.rating ?: 0 }.take(10)
-        val neutralsAndBacklog = likedGames
-            .filter { !it.isPositiveRating && !it.isNegativeRating && (it.rating == 3 || it.isOwned || !it.userNote.isNullOrBlank()) }
-            .take(15)
-
-        val posText = if (positives.isEmpty()) "(nessuno)" else positives.joinToString("\n", transform = ::formatLibraryEntry)
-        val negText = if (negatives.isEmpty()) "(nessuno)" else negatives.joinToString("\n", transform = ::formatLibraryEntry)
-        val backlogText = if (neutralsAndBacklog.isEmpty()) "(nessuno)" else neutralsAndBacklog.joinToString("\n", transform = ::formatLibraryEntry)
         val tasteSection = if (userTastePrompt.isBlank()) {
             "(nessuna preferenza testuale extra)"
         } else {
             userTastePrompt
+        }
+
+        val profileSection = if (gamerSoulProfile != null) {
+            val pillars = gamerSoulProfile.corePillars.joinToString(" | ").ifBlank { "(non specificati)" }
+            val redFlags = gamerSoulProfile.redFlags.joinToString(" | ").ifBlank { "(nessuno)" }
+            """
+            ANIMA DA GIOCATORE (UNICO RIFERIMENTO DI GUSTO):
+            - Archetipo: ${gamerSoulProfile.archetypeTitle}
+            - Ritratto: ${gamerSoulProfile.soulSummary}
+            - Cosa cerca (pilastri): $pillars
+            - Cosa evita (red flag): $redFlags
+
+            PREFERENZE TESTUALI UTENTE:
+            $tasteSection
+            """.trimIndent()
+        } else {
+            val positives = likedGames.filter { it.isPositiveRating }.sortedByDescending { it.rating ?: 0 }.take(15)
+            val negatives = likedGames.filter { it.isNegativeRating }.sortedBy { it.rating ?: 0 }.take(10)
+            val neutralsAndBacklog = likedGames
+                .filter { !it.isPositiveRating && !it.isNegativeRating && (it.rating == 3 || it.isOwned || !it.userNote.isNullOrBlank()) }
+                .take(15)
+            val posText = if (positives.isEmpty()) "(nessuno)" else positives.joinToString("\n", transform = ::formatLibraryEntry)
+            val negText = if (negatives.isEmpty()) "(nessuno)" else negatives.joinToString("\n", transform = ::formatLibraryEntry)
+            val backlogText = if (neutralsAndBacklog.isEmpty()) "(nessuno)" else neutralsAndBacklog.joinToString("\n", transform = ::formatLibraryEntry)
+            """
+            PREFERENZE TESTUALI UTENTE:
+            $tasteSection
+
+            CONTESTO GUSTI (solo per dedurre i tratti ricercati/evitati — NON citare questi titoli nella risposta):
+            Apprezzati (4-5★):
+            $posText
+
+            Non piaciuti (1-2★):
+            $negText
+
+            Altri segnali / note:
+            $backlogText
+            """.trimIndent()
         }
 
         val candidatesText = candidates.joinToString("\n") { deal ->
@@ -424,27 +457,23 @@ class GeminiReranker(
         }
 
         return """
-            Sei un critico e curatore esperto di videogiochi Nintendo Switch. Valuta OGNI SINGOLO gioco in `OFFERTE CANDIDATE` confrontando gameplay loop, ritmo, profondità tattica, accessibilità e atmosfera rispetto ai gusti dell'utente, alle sue note personali sui voti e al suo backlog.
+            Sei un critico e curatore esperto di videogiochi Nintendo Switch.
+            Valuta OGNI SINGOLO gioco in `OFFERTE CANDIDATE` esclusivamente su due assi:
+            1) Quanto il gioco è oggettivamente valido (qualità del gameplay loop, profondità, ritmo, direzione, accoglienza critica/Steam, resa su Switch).
+            2) Quanto rispecchia l'ANIMA DA GIOCATORE dell'utente (i pilastri che cerca e i red flag che evita) e le sue preferenze testuali.
+
+            DIVIETO ASSOLUTO: NON citare, NON nominare e NON fare paragoni con altri videogiochi (né in `badge` né in `analysis`). Parla SOLO del gioco valutato, della sua qualità reale e di come incontra o contrasta l'anima del giocatore.
+
             Scala score 0..100:
-            - 65..100: molto affine ai titoli 4-5★ e alle preferenze dichiarate
-            - 40..64: neutro, misto o interessante ma con compromessi
-            - 0..39: distante dai gusti o troppo vicino ai titoli 1-2★ sconsigliati (dai attenzione alle motivazioni nelle note utente)
+            - 65..100: gioco di alta qualità e fortemente in linea con l'anima del giocatore
+            - 40..64: valido ma parzialmente allineato, o con compromessi rispetto a ciò che cerca/evita
+            - 0..39: debole qualitativamente oppure in contrasto con i red flag e l'anima del giocatore
 
             REGOLA FONDAMENTALE: restituisci un oggetto JSON per TUTTI e ${candidates.size} i titoli elencati (inclusi quelli neutri 40..64, NON omettere alcun `id`).
             Restituisci SOLO un array JSON valido con questo schema esatto:
-            [{"id":"<id>","score":<0..100>,"badge":"<3-6 parole sintetiche per lista>","analysis":"<2 frasi specifiche in italiano (25-45 parole): spiega le meccaniche reali del titolo, in cosa ricorda o differisce dai giochi/note dell'utente e a chi/perché conviene su Switch>"}]
+            [{"id":"<id>","score":<0..100>,"badge":"<3-6 parole sintetiche su qualità e affinità, senza citare altri giochi>","analysis":"<2 frasi specifiche in italiano (25-45 parole): spiega la qualità reale del gioco, le sue meccaniche su Switch e perché incontra o contrasta la tua anima da giocatore, SENZA nominare altri titoli>"}]
 
-            PREFERENZE TESTUALI UTENTE:
-            $tasteSection
-
-            GIOCHI APPREZZATI (4-5★):
-            $posText
-
-            GIOCHI SCONSIGLIATI / NON PIACIUTI (1-2★):
-            $negText
-
-            ALTRI GIOCHI IN LIBRERIA / BACKLOG / 3★ (evita ridondanze o ripetitività rispetto a ciò che ha già):
-            $backlogText
+            $profileSection
 
             OFFERTE CANDIDATE (${candidates.size} titoli):
             $candidatesText
@@ -459,15 +488,20 @@ class GeminiReranker(
             modelId: String,
             likedGames: List<LikedGame>,
             userTastePrompt: String = "",
-            provider: AiProvider = AiProvider.GEMINI
+            provider: AiProvider = AiProvider.GEMINI,
+            gamerSoulProfile: GamerSoulProfile? = null
         ): String {
-            val librarySig = likedGames
-                .filter { it.rating != null || !it.userNote.isNullOrBlank() || it.isOwned }
-                .sortedBy { it.id }
-                .joinToString("|") {
-                    "${it.id}:${it.rating ?: 0}:${if (it.isOwned) 1 else 0}:${it.userNote.orEmpty().trim()}"
-                }
-            val raw = "${provider.id}:$modelId#$librarySig#${userTastePrompt.trim()}"
+            val soulSig = if (gamerSoulProfile != null) {
+                "soul:${gamerSoulProfile.archetypeTitle}|${gamerSoulProfile.soulSummary}|${gamerSoulProfile.corePillars.joinToString(",")}|${gamerSoulProfile.redFlags.joinToString(",")}"
+            } else {
+                likedGames
+                    .filter { it.rating != null || !it.userNote.isNullOrBlank() || it.isOwned }
+                    .sortedBy { it.id }
+                    .joinToString("|") {
+                        "${it.id}:${it.rating ?: 0}:${if (it.isOwned) 1 else 0}:${it.userNote.orEmpty().trim()}"
+                    }
+            }
+            val raw = "v2-soul:${provider.id}:$modelId#$soulSig#${userTastePrompt.trim()}"
             val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
             return digest.joinToString("") { "%02x".format(it) }.take(24)
         }

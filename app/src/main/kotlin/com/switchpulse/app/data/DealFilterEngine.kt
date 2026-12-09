@@ -95,6 +95,7 @@ object DealFilterEngine {
         limit: Int = 60
     ): List<Deal> {
         val rawById = rawDeals.associateBy { it.id }
+        val currentVisible = filterAllEligible(rawDeals, settings, settings.appPlatformFilter)
         val localBaseline = RecommendationEngine.applyRecommendations(
             deals = rawDeals.map { it.copy(aiAffinityScore = null, aiReason = null, aiDetailedReason = null) },
             settings = settings
@@ -106,14 +107,20 @@ object DealFilterEngine {
             limit = limit
         )
         if (limit <= 40) {
-            return primary.mapNotNull { scored -> rawById[scored.id] }
+            val merged = LinkedHashSet<String>(limit)
+            currentVisible.take(limit).forEach { merged += it.id }
+            primary.forEach { if (merged.size < limit) merged += it.id }
+            return merged.mapNotNull { id -> rawById[id] }
         }
 
-        // Reserve extra slots across Switch 2 / Switch 1 / discounted deals when budget permits
-        // so switching platform tabs or demoting discouraged items still retains pre-scored coverage.
+        // Prioritize the exact visible feed (including sort/expiry filters) + immediate replacements,
+        // then reserve extra slots across Switch 2 / Switch 1 / discounted deals when budget permits.
         val pickedIds = LinkedHashSet<String>(limit)
         val primaryLimit = (limit - 12).coerceAtLeast(35)
-        primary.take(primaryLimit).forEach { pickedIds += it.id }
+        currentVisible.take(primaryLimit).forEach { pickedIds += it.id }
+        primary.take(primaryLimit).forEach { candidate ->
+            if (pickedIds.size < primaryLimit) pickedIds += candidate.id
+        }
 
         val secondaryPlatforms = listOf(PlatformFilter.SWITCH_2, PlatformFilter.SWITCH_1, PlatformFilter.ALL)
             .filter { it != settings.appPlatformFilter }

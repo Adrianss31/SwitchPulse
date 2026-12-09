@@ -111,7 +111,8 @@ class RecommendationEngineTest {
         assertEquals(DealMatchSentiment.RECOMMENDED, ranked.first().matchSentiment)
         assertEquals(DealMatchSource.LOCAL, ranked.first().matchSource)
         assertNotNull(ranked.first().matchReason)
-        assertTrue(ranked.first().matchReason!!.contains("Hades"))
+        assertTrue(ranked.first().matchReason!!.contains("Roguelite"))
+        assertFalse(ranked.first().matchReason!!.contains("Hades"))
 
         val shovelwareResult = ranked.first { it.id == "clone-99" }
         assertNull(shovelwareResult.matchReason)
@@ -213,7 +214,8 @@ class RecommendationEngineTest {
         assertEquals("neutral-rpg", normalFeed.first().id)
         val discouraged = normalFeed.first { it.id == "another-kart" }
         assertEquals(DealMatchSentiment.DISCOURAGED, discouraged.matchSentiment)
-        assertTrue(discouraged.matchReason!!.contains("1★"))
+        assertTrue(discouraged.matchReason!!.contains("Poco"))
+        assertFalse(discouraged.matchReason!!.contains("Bad Kart"))
 
         // For You mode hides strongly discouraged games
         val forYouFeed = DealFilterEngine.filterTopTen(

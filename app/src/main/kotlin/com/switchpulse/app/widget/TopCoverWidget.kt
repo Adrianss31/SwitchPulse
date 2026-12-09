@@ -1,5 +1,6 @@
 package com.switchpulse.app.widget
 
+import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.graphics.Bitmap
 import androidx.compose.runtime.Composable
@@ -372,4 +373,18 @@ private typealias ModifierOrGlance = GlanceModifier
 
 class TopCoverWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = TopCoverWidget()
+
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        ensureWidgetSyncInBackground(context)
+    }
+
+    override fun onUpdate(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetIds: IntArray
+    ) {
+        super.onUpdate(context, appWidgetManager, appWidgetIds)
+        ensureWidgetSyncInBackground(context)
+    }
 }

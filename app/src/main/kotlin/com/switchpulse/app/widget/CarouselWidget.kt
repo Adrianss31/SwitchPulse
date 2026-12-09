@@ -1,5 +1,6 @@
 package com.switchpulse.app.widget
 
+import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.graphics.Bitmap
 import androidx.compose.runtime.Composable
@@ -24,6 +25,7 @@ import androidx.glance.appwidget.action.actionRunCallback
 import androidx.glance.appwidget.action.actionStartActivity
 import androidx.glance.appwidget.cornerRadius
 import androidx.glance.appwidget.provideContent
+import androidx.glance.appwidget.state.getAppWidgetState
 import androidx.glance.appwidget.state.updateAppWidgetState
 import androidx.glance.background
 import androidx.glance.currentState
@@ -72,17 +74,24 @@ class CarouselWidget : GlanceAppWidget() {
                     platformOverride = settings.widgetPlatformFilter,
                     limit = 10
                 )
+                val activeRank = runCatching {
+                    getAppWidgetState(context, PreferencesGlanceStateDefinition, id)[KEY_ACTIVE_RANK] ?: 1
+                }.getOrDefault(1)
+                val visibleRanks = carouselSlots(activeRank, topDeals.size)
+                val clampedActive = activeRank.coerceIn(1, topDeals.size.coerceAtLeast(1))
                 val cache = container.repository.coverCache
-                val mainBitmaps = topDeals.mapNotNull { deal ->
-                    cache.loadCachedBitmap(deal.id, CoverBitmapCache.Kind.TALL_MAIN)
+                val mainBitmaps = HashMap<String, Bitmap>(1)
+                val sideBitmaps = HashMap<String, Bitmap>(2)
+                visibleRanks.forEach { rank ->
+                    val deal = topDeals.getOrNull(rank - 1) ?: return@forEach
+                    val isMain = rank == clampedActive
+                    val kind = if (isMain) CoverBitmapCache.Kind.TALL_MAIN else CoverBitmapCache.Kind.TALL_SIDE
+                    val bmp = cache.loadCachedBitmap(deal.id, kind)
                         ?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
-                        ?.let { deal.id to it }
-                }.toMap()
-                val sideBitmaps = topDeals.mapNotNull { deal ->
-                    cache.loadCachedBitmap(deal.id, CoverBitmapCache.Kind.TALL_SIDE)
-                        ?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
-                        ?.let { deal.id to it }
-                }.toMap()
+                    if (bmp != null) {
+                        if (isMain) mainBitmaps[deal.id] = bmp else sideBitmaps[deal.id] = bmp
+                    }
+                }
                 CarouselSnapshot(
                     deals = topDeals,
                     mainBitmaps = mainBitmaps,
@@ -326,4 +335,18 @@ class CarouselStepAction : ActionCallback {
 
 class CarouselWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = CarouselWidget()
+
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        ensureWidgetSyncInBackground(context)
+    }
+
+    override fun onUpdate(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetIds: IntArray
+    ) {
+        super.onUpdate(context, appWidgetManager, appWidgetIds)
+        ensureWidgetSyncInBackground(context)
+    }
 }

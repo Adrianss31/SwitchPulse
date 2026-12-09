@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
@@ -75,7 +76,8 @@ class DealsRepository(
             modelId = settings.rerankTarget.modelId,
             likedGames = settings.likedGames,
             userTastePrompt = settings.userTastePrompt,
-            provider = settings.rerankTarget.provider
+            provider = settings.rerankTarget.provider,
+            gamerSoulProfile = settings.gamerSoulProfile
         )
         val prefix = "$profileSig:"
         skippedKeys.mapNotNull { key ->
@@ -104,9 +106,7 @@ class DealsRepository(
         .flowOn(Dispatchers.Default)
 
     val filteredAppDealsFlow: Flow<List<Deal>> = allEligibleDealsFlow
-        .combine(settingsFlow) { allEligible, _ ->
-            allEligible.take(APP_FEED_LIMIT)
-        }
+        .map { allEligible -> allEligible.take(APP_FEED_LIMIT) }
         .distinctUntilChanged()
         .flowOn(Dispatchers.Default)
 
@@ -144,7 +144,7 @@ class DealsRepository(
                 allowAiCall = allowBackgroundAi
             )
             val freshDeals = if (allowBackgroundAi) {
-                completeVisibleTopDealsAi(initialAiDeals, settings, maxPasses = 2)
+                completeVisibleTopDealsAi(initialAiDeals, settings, maxPasses = 4)
             } else {
                 initialAiDeals
             }
@@ -177,7 +177,7 @@ class DealsRepository(
                 force = force,
                 allowAiCall = true
             )
-            val converged = completeVisibleTopDealsAi(updated, settings, maxPasses = 2)
+            val converged = completeVisibleTopDealsAi(updated, settings, maxPasses = 4)
             preferences.saveCachedDeals(converged)
             updateWidgetForSettings(converged, settings)
             preferences.getSettings().geminiStatusSummary.ifBlank { "Analisi completata" }
@@ -191,7 +191,9 @@ class DealsRepository(
         allowAiCall: Boolean
     ): List<Deal> {
         val ratedGames = settings.likedGames.filter { it.isPositiveRating || it.isNegativeRating }
-        val hasTasteSignals = ratedGames.isNotEmpty() || settings.userTastePrompt.isNotBlank()
+        val hasTasteSignals = settings.gamerSoulProfile != null ||
+            ratedGames.isNotEmpty() ||
+            settings.userTastePrompt.isNotBlank()
         val rerankTask = settings.rerankTarget
         val rerankKey = settings.apiKeyFor(rerankTask.provider)
         val useAi = rerankKey.isNotBlank() &&
@@ -204,7 +206,7 @@ class DealsRepository(
                 rerankKey.isBlank() ->
                     "Chiave mancante per ${rerankTask.provider.displayName} (task Classifica) · aggiungila in Impostazioni"
                 !hasTasteSignals ->
-                    "Chiave salvata (${rerankTask.provider.shortLabel} · ${rerankTask.modelId}) · vota un titolo o scrivi le preferenze"
+                    "Chiave salvata (${rerankTask.provider.shortLabel} · ${rerankTask.modelId}) · genera la tua Anima o vota un titolo"
                 else -> "Peso raccomandazioni a 0% · AI in pausa"
             }
             if (msg.isNotBlank() || settings.geminiStatusSummary.isNotBlank()) {
@@ -219,7 +221,8 @@ class DealsRepository(
             modelId = rerankTask.modelId,
             likedGames = settings.likedGames,
             userTastePrompt = settings.userTastePrompt,
-            provider = rerankTask.provider
+            provider = rerankTask.provider,
+            gamerSoulProfile = settings.gamerSoulProfile
         )
 
         val cachedByNormTitle: MutableMap<String, SemanticRerankEntry> = if (force) {
@@ -276,7 +279,8 @@ class DealsRepository(
             candidates = targetsNeedingAi,
             modelId = rerankTask.modelId,
             userTastePrompt = settings.userTastePrompt,
-            provider = rerankTask.provider
+            provider = rerankTask.provider,
+            gamerSoulProfile = settings.gamerSoulProfile
         )
 
         if (outcome.scores.isNotEmpty()) {
@@ -338,7 +342,8 @@ class DealsRepository(
                 modelId = rerankTask.modelId,
                 likedGames = settings.likedGames,
                 userTastePrompt = settings.userTastePrompt,
-                provider = rerankTask.provider
+                provider = rerankTask.provider,
+                gamerSoulProfile = settings.gamerSoulProfile
             )
 
             val outcome = geminiReranker.rerank(
@@ -347,7 +352,8 @@ class DealsRepository(
                 candidates = missing,
                 modelId = rerankTask.modelId,
                 userTastePrompt = settings.userTastePrompt,
-                provider = rerankTask.provider
+                provider = rerankTask.provider,
+                gamerSoulProfile = settings.gamerSoulProfile
             )
             if (outcome.scores.isEmpty()) {
                 if (!outcome.isError) {
@@ -389,7 +395,7 @@ class DealsRepository(
                 deals = firstPassDeals,
                 settings = settings,
                 initialAttemptedIds = missing.map { it.id }.toSet(),
-                maxPasses = 2
+                maxPasses = 4
             )
             preferences.saveCachedDeals(convergedDeals)
             val totalEvaluated = convergedDeals.count { it.aiAffinityScore != null }
@@ -416,16 +422,34 @@ class DealsRepository(
         val rerankTask = settings.rerankTarget
         val rerankKey = settings.apiKeyFor(rerankTask.provider)
         val ratedGames = settings.likedGames.filter { it.isPositiveRating || it.isNegativeRating }
-        val hasTasteSignals = ratedGames.isNotEmpty() || settings.userTastePrompt.isNotBlank()
+        val hasTasteSignals = settings.gamerSoulProfile != null ||
+            ratedGames.isNotEmpty() ||
+            settings.userTastePrompt.isNotBlank()
         if (rerankKey.isBlank() || !hasTasteSignals) return deals
 
         val profileSig = GeminiReranker.computeProfileSignature(
             modelId = rerankTask.modelId,
             likedGames = settings.likedGames,
             userTastePrompt = settings.userTastePrompt,
-            provider = rerankTask.provider
+            provider = rerankTask.provider,
+            gamerSoulProfile = settings.gamerSoulProfile
         )
-        var workingDeals = deals
+        val cachedByNorm = preferences.database.getAiScoresForProfile(profileSig)
+        var workingDeals = deals.map { deal ->
+            if (deal.aiAffinityScore != null) deal
+            else {
+                val cachedEntry = cachedByNorm[DealTitleNormalizer.normalize(deal.title)]
+                if (cachedEntry != null) {
+                    deal.copy(
+                        aiAffinityScore = cachedEntry.score,
+                        aiReason = cachedEntry.reason,
+                        aiDetailedReason = cachedEntry.detailedReason
+                    )
+                } else {
+                    deal
+                }
+            }
+        }
         val attemptedIds = HashSet(initialAttemptedIds)
 
         repeat(maxPasses) {
@@ -444,7 +468,8 @@ class DealsRepository(
                 candidates = missingVisible,
                 modelId = rerankTask.modelId,
                 userTastePrompt = settings.userTastePrompt,
-                provider = rerankTask.provider
+                provider = rerankTask.provider,
+                gamerSoulProfile = settings.gamerSoulProfile
             )
             if (outcome.scores.isEmpty()) {
                 if (!outcome.isError) {
@@ -515,7 +540,7 @@ class DealsRepository(
     suspend fun testProviderKey(provider: AiProvider): Result<String> {
         val settings = preferences.getSettings()
         val key = settings.apiKeyFor(provider)
-        val candidateModel = listOf(settings.rerankTarget, settings.insightsTarget, settings.soulTarget)
+        val candidateModel = listOf(settings.rerankTarget, settings.soulTarget)
             .firstOrNull { it.provider == provider }
             ?.modelId
             ?.takeIf { it.isNotBlank() }
@@ -568,13 +593,7 @@ class DealsRepository(
     suspend fun getOrFetchGameInsights(deal: Deal, forceRefresh: Boolean = false): GameExternalInsights {
         val sevenDaysMs = 7 * 24 * 60 * 60 * 1000L
         val settings = preferences.getSettings()
-        val insightsTask = settings.insightsTarget
-        val currentProfileSig = GameInsightsClient.computeProfileSignature(
-            likedGames = settings.likedGames,
-            userTastePrompt = settings.userTastePrompt,
-            provider = insightsTask.provider,
-            modelId = insightsTask.modelId
-        )
+        val currentProfileSig = GameInsightsClient.computeProfileSignature()
         if (!forceRefresh) {
             val cached = preferences.getCachedInsight(deal.id)
             if (cached != null &&
@@ -586,11 +605,8 @@ class DealsRepository(
         }
         val fetched = insightsClient.fetchInsights(
             deal = deal,
-            geminiApiKey = settings.apiKeyFor(insightsTask.provider),
-            geminiModel = insightsTask.modelId,
             likedGames = settings.likedGames,
-            userTastePrompt = settings.userTastePrompt,
-            provider = insightsTask.provider
+            userTastePrompt = settings.userTastePrompt
         )
         val hasUsefulData = fetched.metacriticScore != null ||
             !fetched.hltbMainHours.isNullOrBlank() ||

@@ -75,6 +75,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.switchpulse.app.ui.AddGameSheet
 import com.switchpulse.app.ui.FeedScreen
 import com.switchpulse.app.ui.FiltersBottomSheet
@@ -111,7 +112,13 @@ class MainActivity : ComponentActivity() {
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
-                requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                lifecycleScope.launch {
+                    val prefs = SwitchPulseApp.containerFrom(this@MainActivity).preferences
+                    if (!prefs.hasRequestedNotificationPermission()) {
+                        prefs.markNotificationPermissionRequested()
+                        requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
             }
         }
         val openUpdatesInitially = intent?.getBooleanExtra(DealsSyncWorker.EXTRA_OPEN_UPDATES, false) == true
@@ -369,9 +376,7 @@ private fun SwitchPulseRoot(
                                                     duration = SnackbarDuration.Short
                                                 )
                                                 if (res == SnackbarResult.ActionPerformed) {
-                                                    viewModel.setGameOwned(game, game.isOwned)
-                                                    if (game.rating != null) viewModel.setGameRating(game, game.rating)
-                                                    if (!game.userNote.isNullOrBlank()) viewModel.setGameNote(game, game.userNote)
+                                                    viewModel.upsertLibraryGame(game, "“${game.title}” ripristinato")
                                                 }
                                             }
                                         }
@@ -427,13 +432,13 @@ private fun SwitchPulseRoot(
                         onSaveProviderApiKey = viewModel::setProviderApiKey,
                         onTestProviderConnection = { prov, pending -> viewModel.testProviderConnection(prov, pending) },
                         onSelectRerankTarget = viewModel::setRerankTarget,
-                        onSelectInsightsTarget = viewModel::setInsightsTarget,
                         onSelectSoulTarget = viewModel::setSoulTarget,
                         onRefreshModels = { prov -> viewModel.refreshAvailableModels(prov, silent = false) },
                         onRerankWithGeminiNow = viewModel::rerankWithGeminiNow,
                         onBackgroundRerankPolicyChange = viewModel::setBackgroundRerankPolicy,
                         onWidgetPlatformFilterChange = viewModel::setWidgetPlatformFilter,
                         onSyncIntervalChange = viewModel::setSyncInterval,
+                        onSyncPreferredTimeChange = viewModel::setSyncPreferredTime,
                         onAutoCheckUpdatesChange = viewModel::setAutoCheckUpdates,
                         onCheckUpdates = { viewModel.checkForUpdates(silentIfUpToDate = false) },
                         onDownloadAndInstall = viewModel::downloadAndInstall,
@@ -492,9 +497,10 @@ private fun SwitchPulseRoot(
             onSearchGames = viewModel::searchProfileGames,
             onClearSearchResults = viewModel::clearProfileSearchResults,
             onSaveGameToLibrary = { game, rating, owned, note ->
-                viewModel.setGameOwned(game, owned)
-                if (rating != null) viewModel.setGameRating(game, rating)
-                if (note != null) viewModel.setGameNote(game, note)
+                viewModel.upsertLibraryGame(
+                    game = game.copy(rating = rating, isOwned = owned, userNote = note),
+                    statusMessage = "“${game.title}” salvato in libreria"
+                )
             }
         )
     }

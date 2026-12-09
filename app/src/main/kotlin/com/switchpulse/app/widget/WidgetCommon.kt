@@ -26,6 +26,7 @@ import androidx.glance.text.TextAlign
 import androidx.glance.text.TextStyle
 import com.switchpulse.app.MainActivity
 import com.switchpulse.app.R
+import com.switchpulse.app.SwitchPulseApp
 import com.switchpulse.app.worker.SyncScheduler
 
 object WidgetPalette {
@@ -106,6 +107,15 @@ class RefreshDealsAction : ActionCallback {
         glanceId: GlanceId,
         parameters: ActionParameters
     ) {
+        SyncScheduler.triggerImmediate(context)
+    }
+}
+
+fun ensureWidgetSyncInBackground(context: Context) {
+    val app = context.applicationContext as? SwitchPulseApp
+    if (app != null) {
+        app.ensureWidgetSyncFresh()
+    } else {
         SyncScheduler.triggerImmediate(context)
     }
 }

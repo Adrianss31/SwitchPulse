@@ -50,7 +50,9 @@ class AiCompletionClient(
         temperature: Double = 0.25,
         maxOutputTokens: Int = 4096,
         expectJsonObject: Boolean = true,
-        enableGeminiGoogleSearch: Boolean = false
+        enableGeminiGoogleSearch: Boolean = false,
+        expectJsonResponse: Boolean = true,
+        allowThinking: Boolean = true
     ): AiCallResult = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         val effectiveModel = modelId.trim().ifBlank { GeminiModels.defaultModelFor(provider) }
@@ -65,7 +67,9 @@ class AiCompletionClient(
                 prompt = prompt,
                 temperature = temperature,
                 maxOutputTokens = maxOutputTokens,
-                enableGoogleSearch = enableGeminiGoogleSearch
+                enableGoogleSearch = enableGeminiGoogleSearch,
+                expectJsonResponse = expectJsonResponse,
+                allowThinking = allowThinking
             )
             AiProvider.OPENROUTER,
             AiProvider.DEEPSEEK -> buildOpenAiCompatibleRequest(
@@ -126,9 +130,11 @@ class AiCompletionClient(
                 modelId = effectiveModel,
                 prompt = "Rispondi esattamente con: OK",
                 temperature = 0.0,
-                maxOutputTokens = if (provider == AiProvider.GEMINI) 16 else 64,
+                maxOutputTokens = 64,
                 expectJsonObject = false,
-                enableGeminiGoogleSearch = false
+                enableGeminiGoogleSearch = false,
+                expectJsonResponse = false,
+                allowThinking = false
             )
         ) {
             is AiCallResult.Success -> {
@@ -148,9 +154,11 @@ class AiCompletionClient(
         prompt: String,
         temperature: Double,
         maxOutputTokens: Int,
-        enableGoogleSearch: Boolean
+        enableGoogleSearch: Boolean,
+        expectJsonResponse: Boolean,
+        allowThinking: Boolean
     ): Request {
-        val thinking = GeminiModels.thinkingConfigFor(modelId)
+        val thinking = if (allowThinking) GeminiModels.thinkingConfigFor(modelId) else null
         val reqObj = if (enableGoogleSearch) {
             GeminiGenerateRequest(
                 contents = listOf(GeminiContent(parts = listOf(GeminiPart(text = prompt)))),
@@ -165,7 +173,7 @@ class AiCompletionClient(
             GeminiGenerateRequest(
                 contents = listOf(GeminiContent(parts = listOf(GeminiPart(text = prompt)))),
                 generationConfig = GeminiGenerationConfig(
-                    responseMimeType = "application/json",
+                    responseMimeType = if (expectJsonResponse) "application/json" else null,
                     temperature = temperature,
                     maxOutputTokens = maxOutputTokens,
                     thinkingConfig = thinking

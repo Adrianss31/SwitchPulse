@@ -9,10 +9,15 @@ import com.switchpulse.app.data.model.DealTitleNormalizer
 import com.switchpulse.app.data.model.GameExternalInsights
 import com.switchpulse.app.data.model.LikedGame
 import com.switchpulse.app.data.remote.SemanticRerankEntry
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -43,15 +48,54 @@ class PulseDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         encodeDefaults = true
     }
 
-    private val dealsState: MutableStateFlow<List<Deal>> by lazy {
-        MutableStateFlow(readDealsBlocking())
-    }
-    private val libraryState: MutableStateFlow<List<LikedGame>> by lazy {
-        MutableStateFlow(readLibraryBlocking())
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val dealsLoadMutex = Mutex()
+    private val libraryLoadMutex = Mutex()
+    @Volatile private var dealsLoaded = false
+    @Volatile private var libraryLoaded = false
+
+    private val dealsState = MutableStateFlow<List<Deal>>(emptyList())
+    private val libraryState = MutableStateFlow<List<LikedGame>>(emptyList())
+
+    val cachedDealsFlow: Flow<List<Deal>>
+        get() {
+            if (!dealsLoaded) ioScope.launch { ensureDealsLoaded() }
+            return dealsState.asStateFlow()
+        }
+    val libraryFlow: Flow<List<LikedGame>>
+        get() {
+            if (!libraryLoaded) ioScope.launch { ensureLibraryLoaded() }
+            return libraryState.asStateFlow()
+        }
+
+    private suspend fun ensureDealsLoaded() {
+        if (dealsLoaded) return
+        dealsLoadMutex.withLock {
+            if (dealsLoaded) return
+            val loaded = withContext(Dispatchers.IO) { readDealsBlocking() }
+            dealsState.value = loaded
+            dealsLoaded = true
+        }
     }
 
-    val cachedDealsFlow: Flow<List<Deal>> get() = dealsState.asStateFlow()
-    val libraryFlow: Flow<List<LikedGame>> get() = libraryState.asStateFlow()
+    private suspend fun ensureLibraryLoaded() {
+        if (libraryLoaded) return
+        libraryLoadMutex.withLock {
+            if (libraryLoaded) return
+            val loaded = withContext(Dispatchers.IO) { readLibraryBlocking() }
+            libraryState.value = loaded
+            libraryLoaded = true
+        }
+    }
+
+    @Synchronized
+    fun checkpointWal() {
+        runCatching {
+            writableDatabase.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { cursor ->
+                cursor.moveToFirst()
+            }
+        }
+    }
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -149,13 +193,17 @@ class PulseDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         return out
     }
 
-    suspend fun getCachedDeals(): List<Deal> = withContext(Dispatchers.IO) {
-        dealsState.value
+    suspend fun getCachedDeals(): List<Deal> {
+        ensureDealsLoaded()
+        return dealsState.value
     }
 
     suspend fun saveCachedDeals(deals: List<Deal>) = withContext(Dispatchers.IO) {
-        replaceDealsSync(deals)
-        dealsState.value = deals
+        dealsLoadMutex.withLock {
+            replaceDealsSync(deals)
+            dealsState.value = deals
+            dealsLoaded = true
+        }
     }
 
     @Synchronized
@@ -178,13 +226,17 @@ class PulseDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         }
     }
 
-    suspend fun getLibraryGames(): List<LikedGame> = withContext(Dispatchers.IO) {
-        libraryState.value
+    suspend fun getLibraryGames(): List<LikedGame> {
+        ensureLibraryLoaded()
+        return libraryState.value
     }
 
     suspend fun saveLibraryGames(games: List<LikedGame>) = withContext(Dispatchers.IO) {
-        replaceLibrarySync(games)
-        libraryState.value = games
+        libraryLoadMutex.withLock {
+            replaceLibrarySync(games)
+            libraryState.value = games
+            libraryLoaded = true
+        }
     }
 
     @Synchronized
@@ -322,31 +374,37 @@ class PulseDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         if (normTitles.isEmpty()) return emptyMap()
         val foundTtlMs = 21L * 24 * 60 * 60 * 1000L
         val missTtlMs = 7L * 24 * 60 * 60 * 1000L
-        val targetSet = normTitles.toSet()
-        val out = LinkedHashMap<String, CachedSteamLookup>()
-        readableDatabase.rawQuery("SELECT norm_title, json FROM steam_lookup_cache", null).use { cursor ->
-            while (cursor.moveToNext()) {
-                val key = cursor.getString(0)
-                if (key !in targetSet) continue
-                val entry = runCatching {
-                    json.decodeFromString<CachedSteamLookup>(cursor.getString(1))
-                }.getOrNull() ?: continue
-                val ttl = if (entry.found) foundTtlMs else missTtlMs
-                if (nowMs - entry.fetchedAtMs <= ttl) {
-                    out[key] = entry
+        val distinctTitles = normTitles.distinct()
+        val out = LinkedHashMap<String, CachedSteamLookup>(distinctTitles.size)
+        distinctTitles.chunked(400).forEach { chunk ->
+            val placeholders = chunk.joinToString(",") { "?" }
+            readableDatabase.rawQuery(
+                "SELECT norm_title, json FROM steam_lookup_cache WHERE norm_title IN ($placeholders)",
+                chunk.toTypedArray()
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val key = cursor.getString(0)
+                    val entry = runCatching {
+                        json.decodeFromString<CachedSteamLookup>(cursor.getString(1))
+                    }.getOrNull() ?: continue
+                    val ttl = if (entry.found) foundTtlMs else missTtlMs
+                    if (nowMs - entry.fetchedAtMs <= ttl) {
+                        out[key] = entry
+                    }
                 }
             }
         }
         return out
     }
 
-    suspend fun saveSteamLookups(entries: List<CachedSteamLookup>) = withContext(Dispatchers.IO) {
-        if (entries.isEmpty()) return@withContext
-        writeSteamLookupsSync(entries)
-    }
+    suspend fun saveSteamLookups(entries: List<CachedSteamLookup>, nowMs: Long = System.currentTimeMillis()) =
+        withContext(Dispatchers.IO) {
+            if (entries.isEmpty()) return@withContext
+            writeSteamLookupsSync(entries, nowMs)
+        }
 
     @Synchronized
-    private fun writeSteamLookupsSync(entries: List<CachedSteamLookup>) {
+    private fun writeSteamLookupsSync(entries: List<CachedSteamLookup>, nowMs: Long) {
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -358,6 +416,8 @@ class PulseDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 }
                 db.insertWithOnConflict("steam_lookup_cache", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
+            val pruneCutoff = nowMs - 21L * 24 * 60 * 60 * 1000L
+            db.delete("steam_lookup_cache", "fetched_at_ms < ?", arrayOf(pruneCutoff.toString()))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -410,14 +470,22 @@ class PulseDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
         db.beginTransaction()
         try {
+            val stmt = db.compileStatement(
+                """
+                INSERT INTO price_history (norm_title, lowest_price_eur, first_seen_ms, updated_at_ms)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(norm_title) DO UPDATE SET
+                    lowest_price_eur = MIN(lowest_price_eur, excluded.lowest_price_eur),
+                    updated_at_ms = excluded.updated_at_ms
+                """.trimIndent()
+            )
             updatedLowest.forEach { (norm, minPrice) ->
-                val cv = ContentValues().apply {
-                    put("norm_title", norm)
-                    put("lowest_price_eur", minPrice)
-                    put("first_seen_ms", nowMs)
-                    put("updated_at_ms", nowMs)
-                }
-                db.insertWithOnConflict("price_history", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                stmt.clearBindings()
+                stmt.bindString(1, norm)
+                stmt.bindDouble(2, minPrice)
+                stmt.bindLong(3, nowMs)
+                stmt.bindLong(4, nowMs)
+                stmt.execute()
             }
             db.setTransactionSuccessful()
         } finally {

@@ -25,6 +25,10 @@ jobs:
       - name: Run unit tests & debug compile
         run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
 
+      - name: Run Android Lint (diagnostic)
+        continue-on-error: true
+        run: ./gradlew lintDebug --no-daemon
+
       - name: Upload test report on failure
         if: failure()
         uses: actions/upload-artifact@v4

@@ -38,7 +38,31 @@ class SwitchPulseApp : Application() {
         super.onCreate()
         appScope.launch {
             val settings = container.preferences.getSettings()
-            SyncScheduler.schedulePeriodic(this@SwitchPulseApp, settings.syncIntervalHours)
+            SyncScheduler.schedulePeriodic(
+                context = this@SwitchPulseApp,
+                intervalHours = settings.syncIntervalHours,
+                preferredHour = settings.syncPreferredHour,
+                preferredMinute = settings.syncPreferredMinute,
+                replaceExisting = false
+            )
+        }
+    }
+
+    fun ensureWidgetSyncFresh() {
+        appScope.launch {
+            val settings = container.preferences.getSettings()
+            SyncScheduler.schedulePeriodic(
+                context = this@SwitchPulseApp,
+                intervalHours = settings.syncIntervalHours,
+                preferredHour = settings.syncPreferredHour,
+                preferredMinute = settings.syncPreferredMinute,
+                replaceExisting = false
+            )
+            val staleThresholdMs = settings.syncIntervalHours.coerceAtLeast(1) * 60L * 60L * 1000L
+            val ageMs = System.currentTimeMillis() - settings.lastSyncEpochMs
+            if (settings.lastSyncEpochMs <= 0L || ageMs >= staleThresholdMs) {
+                SyncScheduler.triggerImmediate(this@SwitchPulseApp)
+            }
         }
     }
 
