@@ -185,8 +185,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val settings = repository.preferences.getSettings()
             val cached = repository.preferences.getCachedDeals()
-            val twoHoursMs = 2 * 60 * 60 * 1000L
-            if (cached.isEmpty() || System.currentTimeMillis() - settings.lastSyncEpochMs > twoHoursMs) {
+            // Respect the user-selected schedule on open: refresh in foreground only when the
+            // cache is empty or older than the configured interval (e.g. 24h with a 03:00
+            // nightly sync means daytime opens show the night ranking without re-fetching).
+            val staleThresholdMs = settings.syncIntervalHours.coerceAtLeast(1) * 60L * 60L * 1000L
+            if (cached.isEmpty() ||
+                settings.lastSyncEpochMs <= 0L ||
+                System.currentTimeMillis() - settings.lastSyncEpochMs > staleThresholdMs
+            ) {
                 refreshDeals()
             }
             if (settings.autoCheckUpdates && settings.githubRepo.isNotBlank()) {

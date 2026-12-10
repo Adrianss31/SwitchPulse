@@ -372,4 +372,59 @@ class GeminiRerankerTest {
         assertFalse(pingReq.contains("\"responseMimeType\":\"application/json\""))
         assertFalse(pingReq.contains("\"thinkingConfig\""))
     }
+
+    @Test
+    fun `rerank retries a transient HTTP 500 once and then succeeds`() = runBlocking {
+        fun wrapGemini(jsonText: String) = MockResponse().setResponseCode(200).setBody(
+            """{"candidates":[{"content":{"parts":[{"text":${Json.encodeToString(jsonText)}}]}}]}"""
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(500).setBody("""{"error":{"code":500,"message":"boom"}}""")
+        )
+        server.enqueue(
+            wrapGemini("""[{"id":"301","score":88,"badge":"Ottimo","analysis":"Gemma."}]""")
+        )
+
+        val reranker = GeminiReranker(
+            httpClient = OkHttpClient(),
+            endpointBaseUrl = server.url("/v1beta/models/gemini-3.5-flash-lite:generateContent").toString()
+        )
+        val outcome = reranker.rerank(
+            apiKey = "AIzaTestKey",
+            likedGames = sampleRatedGames(),
+            candidates = listOf(sampleDeal()),
+            modelId = GeminiModels.FLASH_LITE
+        )
+
+        assertFalse(outcome.isError)
+        assertEquals(88.0, outcome.scores.getValue("301").score, 0.001)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun `rerank salvages complete items from truncated model output`() = runBlocking {
+        fun wrapGemini(jsonText: String) = MockResponse().setResponseCode(200).setBody(
+            """{"candidates":[{"content":{"parts":[{"text":${Json.encodeToString(jsonText)}}]}}]}"""
+        )
+        // Second item is cut mid-string (token cap): strict decoding would discard everything.
+        val truncated = """[{"id":"301","score":94,"badge":"Capolavoro","analysis":"Prima analisi completa."},{"id":"302","score":70,"badge":"Tronc"""
+        server.enqueue(wrapGemini(truncated))
+        server.enqueue(wrapGemini(truncated)) // recovery pass gets the same truncated shape
+
+        val reranker = GeminiReranker(
+            httpClient = OkHttpClient(),
+            endpointBaseUrl = server.url("/v1beta/models/gemini-3.5-flash-lite:generateContent").toString()
+        )
+        val outcome = reranker.rerank(
+            apiKey = "AIzaTestKey",
+            likedGames = sampleRatedGames(),
+            candidates = listOf(sampleDeal("301"), sampleDeal("302")),
+            modelId = GeminiModels.FLASH_LITE
+        )
+
+        assertFalse(outcome.isError)
+        assertEquals(94.0, outcome.scores.getValue("301").score, 0.001)
+        assertFalse(outcome.scores.containsKey("302"))
+        assertEquals(2, server.requestCount)
+    }
 }

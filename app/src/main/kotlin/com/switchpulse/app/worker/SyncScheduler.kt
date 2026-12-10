@@ -35,7 +35,15 @@ object SyncScheduler {
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
 
-        val request = PeriodicWorkRequestBuilder<DealsSyncWorker>(safeHours.toLong(), TimeUnit.HOURS)
+        // Keep the flex window small (1h) so executions stay close to the scheduled slot
+        // (e.g. a nightly 03:00 sync) instead of drifting anywhere inside the whole period.
+        val flexHours = minOf(1L, safeHours.toLong())
+        val request = PeriodicWorkRequestBuilder<DealsSyncWorker>(
+            safeHours.toLong(),
+            TimeUnit.HOURS,
+            flexHours,
+            TimeUnit.HOURS
+        )
             .setInitialDelay(initialDelayMs, TimeUnit.MILLISECONDS)
             .setConstraints(constraints)
             .build()

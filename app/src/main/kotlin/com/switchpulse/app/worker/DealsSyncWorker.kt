@@ -7,8 +7,6 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
@@ -24,6 +22,7 @@ import com.switchpulse.app.data.DealFilterEngine
 import com.switchpulse.app.data.model.BackgroundRerankPolicy
 import com.switchpulse.app.data.model.Deal
 import com.switchpulse.app.data.model.LikedGame
+import com.switchpulse.app.data.remote.NetworkStatus
 import com.switchpulse.app.update.UpdateCheckResult
 
 class DealsSyncWorker(
@@ -32,6 +31,12 @@ class DealsSyncWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        // WorkManager constraints only guarantee a CONNECTED network, not a validated one:
+        // at night a Wi-Fi association without WAN would make every DNS lookup fail.
+        // Defer to WorkManager's backoff instead of burning a sync attempt on a dead network.
+        if (!NetworkStatus.isInternetValidated(applicationContext)) {
+            return Result.retry()
+        }
         val container = SwitchPulseApp.containerFrom(applicationContext)
         val repository = container.repository
         val settings = repository.preferences.getSettings()
@@ -79,14 +84,7 @@ class DealsSyncWorker(
         return if (refreshResult.isSuccess) Result.success() else Result.retry()
     }
 
-    private fun isOnWifiOrUnmetered(): Boolean {
-        val cm = applicationContext.getSystemService(ConnectivityManager::class.java) ?: return false
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
-    }
+    private fun isOnWifiOrUnmetered(): Boolean = NetworkStatus.isOnWifiOrUnmetered(applicationContext)
 
     private fun showPriceAlertNotifications(alerts: List<Pair<LikedGame, Deal>>) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

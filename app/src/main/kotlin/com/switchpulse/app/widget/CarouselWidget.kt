@@ -74,6 +74,13 @@ class CarouselWidget : GlanceAppWidget() {
                     platformOverride = settings.widgetPlatformFilter,
                     limit = 10
                 )
+                // Self-heal missing cover files at render time (system widget updates,
+                // cache purges): prefetch is a no-op when every variant is already cached.
+                runCatching {
+                    container.repository.coverCache.prefetchCovers(
+                        topDeals.map { it.id to it.imageUrl }
+                    )
+                }
                 val activeRank = runCatching {
                     getAppWidgetState(context, PreferencesGlanceStateDefinition, id)[KEY_ACTIVE_RANK] ?: 1
                 }.getOrDefault(1)

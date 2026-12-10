@@ -10,6 +10,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonObject
 import okhttp3.OkHttpClient
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
@@ -165,14 +169,16 @@ data class GeminiRerankOutcome(
 class GeminiReranker(
     private val httpClient: OkHttpClient = defaultHttpClient(),
     private val endpointBaseUrl: String? = null,
-    private val openAiEndpointOverride: String? = null
+    private val openAiEndpointOverride: String? = null,
+    networkReady: (() -> Boolean)? = null
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val aiClient = AiCompletionClient(
         httpClient = httpClient,
         geminiEndpointOverride = endpointBaseUrl,
         openRouterEndpointOverride = openAiEndpointOverride,
-        deepSeekEndpointOverride = openAiEndpointOverride
+        deepSeekEndpointOverride = openAiEndpointOverride,
+        networkReady = networkReady
     )
 
     fun computeProfileSignature(
@@ -252,6 +258,7 @@ class GeminiReranker(
         val timeStr = SimpleDateFormat("HH:mm", Locale.ITALY).format(Date())
         val combinedScores = LinkedHashMap<String, SemanticRerankEntry>()
         var lastError: String? = null
+        var lastErrorCode: Int? = null
 
         val batches = topCandidates.chunked(BATCH_SIZE)
         for (batch in batches) {
@@ -275,6 +282,7 @@ class GeminiReranker(
             ) {
                 is AiCallResult.Failure -> {
                     lastError = result.message
+                    lastErrorCode = result.httpCode
                     if (result.httpCode == 401 || result.httpCode == 403 || result.httpCode == 429) {
                         break
                     }
@@ -291,8 +299,11 @@ class GeminiReranker(
         }
 
         // Single lightweight recovery pass if the model omitted any visible Top-30 item(s).
+        // Runs also after unreadable/truncated output, but never on hard quota/auth failures:
+        // retrying those instantly only burns more provider quota.
         val missingPrimary = topCandidates.take(30).filter { it.id !in combinedScores }
-        if (lastError == null && combinedScores.isNotEmpty() && missingPrimary.isNotEmpty()) {
+        val hardFailure = lastErrorCode == 401 || lastErrorCode == 403 || lastErrorCode == 429
+        if (!hardFailure && combinedScores.isNotEmpty() && missingPrimary.isNotEmpty()) {
             val recoveryPrompt = buildPrompt(
                 likedGames = likedGames,
                 candidates = missingPrimary.take(BATCH_SIZE),
@@ -374,7 +385,85 @@ class GeminiReranker(
                     detailedReason = detailed
                 )
             }
-        }.getOrDefault(emptyMap())
+        }.getOrElse {
+            // Strict decoding is all-or-nothing: one malformed item (e.g. score as string)
+            // or output truncated at the token cap (finishReason=MAX_TOKENS) used to discard
+            // the whole batch. Salvage every complete JSON object instead.
+            salvageModelScores(cleaned)
+        }
+    }
+
+    private fun salvageModelScores(text: String): Map<String, SemanticRerankEntry> {
+        val out = LinkedHashMap<String, SemanticRerankEntry>()
+        var depth = 0
+        var start = -1
+        var inString = false
+        var escaped = false
+        for (i in text.indices) {
+            val ch = text[i]
+            if (start < 0) {
+                if (ch == '{') {
+                    start = i
+                    depth = 1
+                    inString = false
+                    escaped = false
+                }
+                continue
+            }
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (ch == '\\' && inString) {
+                escaped = true
+                continue
+            }
+            if (ch == '"') {
+                inString = !inString
+                continue
+            }
+            if (inString) continue
+            when (ch) {
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) {
+                        parseLenientScoreObject(text.substring(start, i + 1))?.let { (id, entry) ->
+                            out.putIfAbsent(id, entry)
+                        }
+                        start = -1
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun parseLenientScoreObject(objText: String): Pair<String, SemanticRerankEntry>? {
+        val obj = runCatching { json.parseToJsonElement(objText).jsonObject }.getOrNull() ?: return null
+        val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+        val scorePrim = obj["score"] as? JsonPrimitive
+        val score = scorePrim?.doubleOrNull
+            ?: scorePrim?.contentOrNull?.toDoubleOrNull()
+            ?: 0.0
+
+        fun textField(vararg names: String): String? = names.firstNotNullOfOrNull { name ->
+            (obj[name] as? JsonPrimitive)?.contentOrNull
+        }
+
+        val badge = textField("badge", "reason")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?.take(64)
+        val detailed = textField("analysis", "reason")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?.take(420)
+        return id to SemanticRerankEntry(
+            score = score.coerceIn(0.0, 100.0),
+            reason = badge,
+            detailedReason = detailed
+        )
     }
 
     private fun extractJsonArray(text: String): String? {

@@ -52,10 +52,10 @@ class CoverBitmapCache(
                         val thumbTarget = if (index in 1..4) coverFile(id, Kind.THUMB) else null
                         val mainTarget = coverFile(id, Kind.TALL_MAIN)
                         val sideTarget = coverFile(id, Kind.TALL_SIDE)
-                        val needsFetch = (heroTarget != null && !heroTarget.exists()) ||
-                            (thumbTarget != null && !thumbTarget.exists()) ||
-                            !mainTarget.exists() ||
-                            !sideTarget.exists()
+                        val needsFetch = (heroTarget != null && !isUsableFile(heroTarget)) ||
+                            (thumbTarget != null && !isUsableFile(thumbTarget)) ||
+                            !isUsableFile(mainTarget) ||
+                            !isUsableFile(sideTarget)
                         if (needsFetch) {
                             semaphore.withPermit {
                                 downloadAndPrepareVariants(
@@ -107,7 +107,7 @@ class CoverBitmapCache(
             Kind.TALL_MAIN -> listOf(Kind.TALL_MAIN, Kind.HERO, Kind.TALL_SIDE)
             Kind.TALL_SIDE -> listOf(Kind.TALL_SIDE, Kind.TALL_MAIN, Kind.THUMB)
         }
-        val file = candidates.map { coverFile(dealId, it) }.firstOrNull { it.exists() } ?: return null
+        val file = candidates.map { coverFile(dealId, it) }.firstOrNull { isUsableFile(it) } ?: return null
         val options = BitmapFactory.Options().apply {
             inPreferredConfig = Bitmap.Config.RGB_565
         }
@@ -144,22 +144,22 @@ class CoverBitmapCache(
                 }
                 val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return
                 try {
-                    if (heroTarget != null && !heroTarget.exists()) {
+                    if (heroTarget != null && !isUsableFile(heroTarget)) {
                         val bmp = centerCropScale(decoded, targetWidth = HERO_WIDTH_PX, targetHeight = HERO_HEIGHT_PX)
                         writeJpeg(bmp, heroTarget, 82)
                         if (bmp !== decoded) bmp.recycle()
                     }
-                    if (thumbTarget != null && !thumbTarget.exists()) {
+                    if (thumbTarget != null && !isUsableFile(thumbTarget)) {
                         val bmp = centerCropScale(decoded, targetWidth = THUMB_WIDTH_PX, targetHeight = THUMB_HEIGHT_PX)
                         writeJpeg(bmp, thumbTarget, 80)
                         if (bmp !== decoded) bmp.recycle()
                     }
-                    if (!mainTarget.exists()) {
+                    if (!isUsableFile(mainTarget)) {
                         val bmp = centerCropScale(decoded, targetWidth = TALL_MAIN_WIDTH_PX, targetHeight = TALL_HEIGHT_PX)
                         writeJpeg(bmp, mainTarget, 82)
                         if (bmp !== decoded) bmp.recycle()
                     }
-                    if (!sideTarget.exists()) {
+                    if (!isUsableFile(sideTarget)) {
                         val bmp = centerCropScale(decoded, targetWidth = TALL_SIDE_WIDTH_PX, targetHeight = TALL_HEIGHT_PX)
                         writeJpeg(bmp, sideTarget, 78)
                         if (bmp !== decoded) bmp.recycle()
@@ -193,11 +193,31 @@ class CoverBitmapCache(
         }
     }
 
+    /**
+     * A cache file counts as usable only if it decodes to a non-empty bitmap. Plain
+     * `exists()` treated interrupted/truncated writes as valid downloads forever,
+     * leaving the affected widget tiles permanently blank.
+     */
+    private fun isUsableFile(file: File): Boolean {
+        if (!file.isFile || file.length() <= 0L) return false
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, opts)
+        return opts.outWidth > 0 && opts.outHeight > 0
+    }
+
     private fun writeJpeg(bitmap: Bitmap, target: File, quality: Int) {
         val buffer = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, quality, buffer)
-        FileOutputStream(target).use { out ->
+        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, quality, buffer)) return
+        // Atomic write via tmp file + rename: a process killed mid-write must never
+        // leave a truncated JPEG behind under the final cache filename.
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        FileOutputStream(tmp).use { out ->
             out.write(buffer.toByteArray())
+            out.flush()
+        }
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
         }
     }
 

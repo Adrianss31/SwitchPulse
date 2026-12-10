@@ -55,12 +55,22 @@ class TopCoverWidget : GlanceAppWidget() {
                 val container = SwitchPulseApp.containerFrom(context)
                 val settings = container.preferences.getSettings()
                 val rawDeals = container.preferences.getCachedDeals()
-                val topDeals = DealFilterEngine.filterTopTen(
+                val allTopDeals = DealFilterEngine.filterTopTen(
                     rawDeals = rawDeals,
                     settings = settings,
                     platformOverride = settings.widgetPlatformFilter,
                     limit = 10
-                ).take(4)
+                )
+                // Self-heal missing cover files at render time (system widget updates,
+                // cache purges): prefetch is a no-op when every variant is already cached.
+                // Always pass the full Top 10, otherwise pruning would delete the
+                // carousel variants for ranks 5-10.
+                runCatching {
+                    container.repository.coverCache.prefetchCovers(
+                        allTopDeals.map { it.id to it.imageUrl }
+                    )
+                }
+                val topDeals = allTopDeals.take(4)
 
                 val bitmaps = topDeals.mapIndexedNotNull { index, deal ->
                     val kind = if (index == 0) CoverBitmapCache.Kind.HERO else CoverBitmapCache.Kind.THUMB

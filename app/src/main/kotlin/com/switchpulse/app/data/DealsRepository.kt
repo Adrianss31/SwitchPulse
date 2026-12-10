@@ -22,6 +22,7 @@ import com.switchpulse.app.data.remote.GeminiModels
 import com.switchpulse.app.data.remote.GeminiModelsClient
 import com.switchpulse.app.data.remote.GeminiReranker
 import com.switchpulse.app.data.remote.GeminiSoulClient
+import com.switchpulse.app.data.remote.NetworkStatus
 import com.switchpulse.app.data.remote.NintendoEshopClient
 import com.switchpulse.app.data.remote.SemanticRerankEntry
 import com.switchpulse.app.data.remote.SteamLookupCache
@@ -52,7 +53,10 @@ class DealsRepository(
                 preferences.database.saveSteamLookups(entries)
         }
     ),
-    private val geminiReranker: GeminiReranker = GeminiReranker(httpClient = sharedHttpClient),
+    private val geminiReranker: GeminiReranker = GeminiReranker(
+        httpClient = sharedHttpClient,
+        networkReady = { NetworkStatus.isInternetValidated(context) }
+    ),
     private val insightsClient: GameInsightsClient = GameInsightsClient(
         httpClient = sharedHttpClient
     ),
@@ -137,13 +141,16 @@ class DealsRepository(
             if (forceAiRerank) {
                 _skippedAiKeysFlow.value = emptySet()
             }
-            val initialAiDeals = applyAiWithPerDealCache(
+            val initialAi = applyAiWithPerDealCache(
                 deals = annotatedDeals,
                 settings = settings,
                 force = forceAiRerank,
                 allowAiCall = allowBackgroundAi
             )
-            val freshDeals = if (allowBackgroundAi) {
+            val initialAiDeals = initialAi.deals
+            // If the AI call failed outright (quota/auth/network), do not immediately burn
+            // more provider calls in the completion passes: keep cache/local scores as-is.
+            val freshDeals = if (allowBackgroundAi && !initialAi.hardFailed) {
                 completeVisibleTopDealsAi(initialAiDeals, settings, maxPasses = 4)
             } else {
                 initialAiDeals
@@ -171,25 +178,35 @@ class DealsRepository(
             } else {
                 cached
             }
-            val updated = applyAiWithPerDealCache(
+            val applied = applyAiWithPerDealCache(
                 deals = cleared,
                 settings = settings,
                 force = force,
                 allowAiCall = true
             )
-            val converged = completeVisibleTopDealsAi(updated, settings, maxPasses = 4)
+            val updated = applied.deals
+            val converged = if (applied.hardFailed) {
+                updated
+            } else {
+                completeVisibleTopDealsAi(updated, settings, maxPasses = 4)
+            }
             preferences.saveCachedDeals(converged)
             updateWidgetForSettings(converged, settings)
             preferences.getSettings().geminiStatusSummary.ifBlank { "Analisi completata" }
         }
     }
 
+    private data class AiApplyResult(
+        val deals: List<Deal>,
+        val hardFailed: Boolean
+    )
+
     private suspend fun applyAiWithPerDealCache(
         deals: List<Deal>,
         settings: FilterSettings,
         force: Boolean,
         allowAiCall: Boolean
-    ): List<Deal> {
+    ): AiApplyResult {
         val ratedGames = settings.likedGames.filter { it.isPositiveRating || it.isNegativeRating }
         val hasTasteSignals = settings.gamerSoulProfile != null ||
             ratedGames.isNotEmpty() ||
@@ -212,9 +229,12 @@ class DealsRepository(
             if (msg.isNotBlank() || settings.geminiStatusSummary.isNotBlank()) {
                 preferences.saveGeminiRunState(msg, "")
             }
-            return deals.map {
-                it.copy(aiAffinityScore = null, aiReason = null, aiDetailedReason = null)
-            }
+            return AiApplyResult(
+                deals = deals.map {
+                    it.copy(aiAffinityScore = null, aiReason = null, aiDetailedReason = null)
+                },
+                hardFailed = false
+            )
         }
 
         val profileSig = geminiReranker.computeProfileSignature(
@@ -261,7 +281,7 @@ class DealsRepository(
                 statusSummary = "✨ Cache AI attiva (${rerankTask.provider.shortLabel} · ${rerankTask.modelId}) · $evaluatedCount/${aiTargets.size} già valutate",
                 signature = profileSig
             )
-            return preAttached
+            return AiApplyResult(deals = preAttached, hardFailed = false)
         }
 
         if (!allowAiCall) {
@@ -270,7 +290,7 @@ class DealsRepository(
                 statusSummary = "✨ Cache parziale ($cachedCount/${aiTargets.size}) · rerank automatico in pausa su rete attuale",
                 signature = profileSig
             )
-            return preAttached
+            return AiApplyResult(deals = preAttached, hardFailed = false)
         }
 
         val outcome = geminiReranker.rerank(
@@ -308,19 +328,22 @@ class DealsRepository(
             signature = if (outcome.isError && cachedByNormTitle.isEmpty()) "" else profileSig
         )
 
-        return preAttached.map { deal ->
-            val entry = outcome.scores[deal.id]
-                ?: cachedByNormTitle[DealTitleNormalizer.normalize(deal.title)]
-            if (entry != null) {
-                deal.copy(
-                    aiAffinityScore = entry.score,
-                    aiReason = entry.reason,
-                    aiDetailedReason = entry.detailedReason
-                )
-            } else {
-                deal
-            }
-        }
+        return AiApplyResult(
+            deals = preAttached.map { deal ->
+                val entry = outcome.scores[deal.id]
+                    ?: cachedByNormTitle[DealTitleNormalizer.normalize(deal.title)]
+                if (entry != null) {
+                    deal.copy(
+                        aiAffinityScore = entry.score,
+                        aiReason = entry.reason,
+                        aiDetailedReason = entry.detailedReason
+                    )
+                } else {
+                    deal
+                }
+            },
+            hardFailed = outcome.isError
+        )
     }
 
     suspend fun rerankMissingVisibleDeals(visibleDeals: List<Deal>): Result<String> {

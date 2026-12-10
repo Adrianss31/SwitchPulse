@@ -2,6 +2,7 @@ package com.switchpulse.app.data.remote
 
 import com.switchpulse.app.data.model.AiProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
@@ -15,7 +16,11 @@ import java.util.concurrent.TimeUnit
 
 sealed interface AiCallResult {
     data class Success(val text: String, val httpCode: Int = 200) : AiCallResult
-    data class Failure(val message: String, val httpCode: Int? = null) : AiCallResult
+    data class Failure(
+        val message: String,
+        val httpCode: Int? = null,
+        val retryAfterMs: Long? = null
+    ) : AiCallResult
 }
 
 /**
@@ -26,7 +31,8 @@ class AiCompletionClient(
     private val httpClient: OkHttpClient = defaultHttpClient(),
     private val geminiEndpointOverride: String? = null,
     private val openRouterEndpointOverride: String? = null,
-    private val deepSeekEndpointOverride: String? = null
+    private val deepSeekEndpointOverride: String? = null,
+    private val networkReady: (() -> Boolean)? = null
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -83,33 +89,82 @@ class AiCompletionClient(
             )
         }
 
-        runCatching {
+        // Transient failures (DNS/unknown host, timeouts, 429, 5xx) get a few retries with
+        // exponential backoff: a single-attempt policy turned momentary connectivity blips
+        // (Wi-Fi reconnecting at app open, router hiccups at night) into persistent errors.
+        // Deterministic failures (401/403/400/404) are returned immediately.
+        var lastFailure: AiCallResult.Failure? = null
+        var attempt = 0
+        while (attempt < MAX_ATTEMPTS) {
+            attempt++
+            val result = if (networkReady != null && !networkReady.invoke()) {
+                AiCallResult.Failure("Rete non disponibile: nessuna connessione validata")
+            } else {
+                executeOnce(provider, effectiveModel, request)
+            }
+            if (result is AiCallResult.Success) return@withContext result
+            val failure = result as AiCallResult.Failure
+            lastFailure = failure
+            if (!isTransientFailure(failure) || attempt >= MAX_ATTEMPTS) {
+                return@withContext failure
+            }
+            delay(backoffDelayMs(attempt, failure.retryAfterMs))
+        }
+        return@withContext lastFailure
+            ?: AiCallResult.Failure("Errore sconosciuto ${provider.shortLabel} ($effectiveModel)")
+    }
+
+    private fun executeOnce(
+        provider: AiProvider,
+        effectiveModel: String,
+        request: Request
+    ): AiCallResult {
+        return runCatching {
             httpClient.newCall(request).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val errMsg = extractProviderError(provider, raw).ifBlank { "richiesta rifiutata" }
-                    return@use AiCallResult.Failure(
+                    AiCallResult.Failure(
                         message = "HTTP ${response.code}: $errMsg",
-                        httpCode = response.code
+                        httpCode = response.code,
+                        retryAfterMs = parseRetryAfterMs(response.header("Retry-After"))
                     )
-                }
-
-                val text = when (provider) {
-                    AiProvider.GEMINI -> extractGeminiText(raw)
-                    AiProvider.OPENROUTER,
-                    AiProvider.DEEPSEEK -> extractOpenAiText(raw)
-                }
-
-                if (text.isBlank()) {
-                    AiCallResult.Failure("Risposta vuota da ${provider.shortLabel} ($effectiveModel)", response.code)
                 } else {
-                    AiCallResult.Success(text = text, httpCode = response.code)
+                    val text = when (provider) {
+                        AiProvider.GEMINI -> extractGeminiText(raw)
+                        AiProvider.OPENROUTER,
+                        AiProvider.DEEPSEEK -> extractOpenAiText(raw)
+                    }
+
+                    if (text.isBlank()) {
+                        AiCallResult.Failure("Risposta vuota da ${provider.shortLabel} ($effectiveModel)", response.code)
+                    } else {
+                        AiCallResult.Success(text = text, httpCode = response.code)
+                    }
                 }
             }
         }.getOrElse { err ->
             AiCallResult.Failure("Timeout/errore rete ${provider.shortLabel}: ${err.message ?: "sconosciuto"}")
         }
     }
+
+    private fun isTransientFailure(failure: AiCallResult.Failure): Boolean {
+        val code = failure.httpCode ?: return true // network gate / IOException / DNS / timeout
+        if (code == 429) {
+            // Respect long quota windows: retrying sooner only burns more quota.
+            return (failure.retryAfterMs ?: 0L) <= MAX_RETRY_AFTER_MS
+        }
+        return code == 408 || code in 500..599
+    }
+
+    private fun backoffDelayMs(attempt: Int, retryAfterMs: Long?): Long {
+        val computed = 2_000L shl (attempt - 1).coerceIn(0, 3)
+        val base = retryAfterMs ?: computed
+        return base.coerceIn(1_000L, MAX_RETRY_AFTER_MS)
+    }
+
+    private fun parseRetryAfterMs(header: String?): Long? =
+        header?.trim()?.toLongOrNull()?.let { (it * 1_000L).coerceIn(0L, 120_000L) }
 
     suspend fun testConnection(
         provider: AiProvider,
@@ -262,6 +317,9 @@ class AiCompletionClient(
     }
 
     companion object {
+        private const val MAX_ATTEMPTS = 4
+        private const val MAX_RETRY_AFTER_MS = 20_000L
+
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val THINK_BLOCK_REGEX = Regex("(?is)<think>.*?</think>")
 
