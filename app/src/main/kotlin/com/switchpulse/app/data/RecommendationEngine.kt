@@ -123,8 +123,8 @@ object RecommendationEngine {
         val negProfile = mergeVectors(negVectors.map { it.second.weights })
         val ratedByNormTitle = ratedGames.associateBy { DealTitleNormalizer.normalize(it.title) }
 
-        val maxBoost = if (settings.forYouOnlyMode) 64.0 else 38.0
-        val maxPenalty = if (settings.forYouOnlyMode) 68.0 else 42.0
+        val maxBoost = if (settings.forYouOnlyMode) 82.0 else 50.0
+        val maxPenalty = if (settings.forYouOnlyMode) 85.0 else 52.0
 
         return deals.map { deal ->
             val dealFeatures = buildFeatureVector(
@@ -143,14 +143,21 @@ object RecommendationEngine {
 
             val semanticCentered = deal.aiAffinityScore?.let { ((it - 50.0) / 50.0).coerceIn(-1.0, 1.0) }
             val combinedAffinity = if (semanticCentered != null) {
-                semanticCentered * 0.80 + localAffinity * 0.20
+                semanticCentered * 0.85 + localAffinity * 0.15
             } else {
                 localAffinity
             }
 
-            // Anti-shovelware guardrail: unverified low-acclaim titles cannot ride positive tag overlap.
+            // Anti-shovelware guardrail: unverified low-acclaim titles cannot ride positive tag overlap,
+            // while high-confidence AI picks on legitimate priced releases (e.g. new Switch 2 exclusives)
+            // are not silenced solely because Steam review counts are absent.
             val isVerifiedQuality = DealScorer.isVerifiedQualityDeal(deal)
-            val qualityScale = if (isVerifiedQuality) 1.0 else 0.25
+            val steamSentiment = if (deal.steamReviewCount > 0) deal.steamPositivePercent else null
+            val isAiHighConfidence = (deal.aiAffinityScore ?: 0.0) >= 72.0 &&
+                deal.regularPriceEur >= 9.99 &&
+                (steamSentiment == null || steamSentiment >= 70)
+            val effectiveVerified = isVerifiedQuality || isAiHighConfidence
+            val qualityScale = if (effectiveVerified) 1.0 else 0.25
 
             val adjustment = if (combinedAffinity >= 0.0) {
                 combinedAffinity * maxBoost * weightRatio * qualityScale
@@ -175,7 +182,7 @@ object RecommendationEngine {
                         else -> DealMatchSentiment.NONE
                     }
                 }
-                combinedAffinity >= 0.14 && isVerifiedQuality -> {
+                combinedAffinity >= 0.14 && effectiveVerified -> {
                     sentiment = DealMatchSentiment.RECOMMENDED
                     if (hasAiReason) {
                         reason = deal.aiReason
@@ -207,11 +214,19 @@ object RecommendationEngine {
                 }
             }
 
-            val baseScore = if (deal.hotScore > 0.0) {
+            val rawBaseScore = if (deal.hotScore > 0.0) {
                 deal.hotScore
             } else {
                 (50.0 - deal.popularityRank.coerceAtMost(49)).coerceAtLeast(1.0)
             }
+            // In For You mode (or when AI evaluated the deal), compress raw hotScore so a 95/100
+            // soul match at -20%/-30% beats a 60/100 fresh -85% mainstream discount.
+            val baseScale = when {
+                settings.forYouOnlyMode && deal.aiAffinityScore != null -> 0.50
+                deal.aiAffinityScore != null -> (1.0 - 0.35 * weightRatio).coerceIn(0.55, 1.0)
+                else -> 1.0
+            }
+            val baseScore = rawBaseScore * baseScale
 
             deal.copy(
                 personalScore = (baseScore + adjustment).coerceAtLeast(0.5),

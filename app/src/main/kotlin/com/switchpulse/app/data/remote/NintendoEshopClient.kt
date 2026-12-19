@@ -68,24 +68,24 @@ class NintendoEshopClient(
         )
         val preferredCats = RecommendationEngine.topLikedCategories(likedGames, limit = 3)
 
-        val (generalDocs, switch2Docs, recentDocs, tasteDocs, chartEntries) = coroutineScope {
+        val (generalDocs, switch2Docs, recentDocs, tasteDocs, popularLiveDocs, chartEntries) = coroutineScope {
             val generalDeferred = async {
                 querySearch(
                     fq = "type:GAME AND price_has_discount_b:true AND (system_type:*nintendoswitch* OR system_type:*nintendoswitch2*)",
-                    rows = 350
+                    rows = 400
                 )
             }
             val switch2Deferred = async {
                 querySearch(
                     fq = "type:GAME AND price_has_discount_b:true AND system_type:*nintendoswitch2*",
-                    rows = 150
+                    rows = 180
                 )
             }
             val recentDeferred = async {
                 runCatching {
                     querySearch(
                         fq = "type:GAME AND price_has_discount_b:true AND dates_released_dts:[$recentCutoffIso TO *] AND (system_type:*nintendoswitch* OR system_type:*nintendoswitch2*)",
-                        rows = 180
+                        rows = 200
                     )
                 }.getOrDefault(emptyList())
             }
@@ -97,10 +97,20 @@ class NintendoEshopClient(
                     runCatching {
                         querySearch(
                             fq = "type:GAME AND price_has_discount_b:true AND game_categories_txt:($catClause) AND (system_type:*nintendoswitch* OR system_type:*nintendoswitch2*)",
-                            rows = 120
+                            rows = 150
                         )
                     }.getOrDefault(emptyList())
                 }
+            }
+            // Catch live holiday/fresh sales whose Solr price_has_discount_b flag lags behind
+            // api.ec.nintendo.com/v1/price: fetch top popular paid titles and verify live prices.
+            val popularLiveDeferred = async {
+                runCatching {
+                    querySearch(
+                        fq = "type:GAME AND price_regular_f:[9 TO *] AND (system_type:*nintendoswitch* OR system_type:*nintendoswitch2*)",
+                        rows = 200
+                    )
+                }.getOrDefault(emptyList())
             }
             val chartsDeferred = async { fetchBestSellerCharts() }
 
@@ -109,6 +119,7 @@ class NintendoEshopClient(
                 switch2 = switch2Deferred.await(),
                 recent = recentDeferred.await(),
                 taste = tasteDeferred.await(),
+                popularLive = popularLiveDeferred.await(),
                 charts = chartsDeferred.await()
             )
         }
@@ -128,6 +139,7 @@ class NintendoEshopClient(
             switch2Docs = switch2Docs,
             recentDocs = recentDocs,
             tasteDocs = tasteDocs,
+            popularLiveDocs = popularLiveDocs,
             discountedChartIds = discountedChartIds
         )
 
@@ -227,8 +239,9 @@ class NintendoEshopClient(
      */
     suspend fun enrichDiscoveryPicks(picks: List<AiDiscoveryPick>): List<AiDiscoveryPick> = withContext(Dispatchers.IO) {
         if (picks.isEmpty()) return@withContext emptyList()
+        val now = clock.instant()
         val semaphore = Semaphore(4)
-        coroutineScope {
+        val matchedPairs: List<Pair<AiDiscoveryPick, SolrDoc?>> = coroutineScope {
             picks.map { pick ->
                 async(Dispatchers.IO) {
                     val normTarget = DealTitleNormalizer.normalize(pick.title)
@@ -237,38 +250,72 @@ class NintendoEshopClient(
                             querySearch(
                                 q = normTarget,
                                 fq = "type:GAME AND (system_type:*nintendoswitch* OR system_type:*nintendoswitch2*)",
-                                rows = 4
+                                rows = 8
                             )
                         }
                     }.getOrDefault(emptyList())
 
-                    val matched = docs.firstOrNull { doc ->
-                        DealTitleNormalizer.normalize(doc.title.orEmpty()) == normTarget
-                    } ?: docs.firstOrNull { doc ->
-                        val docNorm = DealTitleNormalizer.normalize(doc.title.orEmpty())
-                        docNorm.contains(normTarget) || normTarget.contains(docNorm)
-                    } ?: docs.firstOrNull()
+                    // Strict scored match: rejects sequel mismatches (e.g. "Monster Train" vs "Monster Train 2")
+                    // and avoids attaching unrelated fallback games when a title is not on Switch eShop.
+                    val matched = docs
+                        .mapNotNull { doc ->
+                            val score = DealTitleNormalizer.scoreTitleMatch(doc.title.orEmpty(), pick.title)
+                            if (score > 0) doc to score else null
+                        }
+                        .maxByOrNull { (_, score) -> score }
+                        ?.first
 
-                    if (matched == null) {
-                        pick
-                    } else {
-                        val regular = matched.priceRegularF?.takeIf { it > 0.0 }
-                        val discounted = matched.priceDiscountedF?.takeIf { it > 0.0 }
-                        val pct = matched.priceDiscountPercentageF?.toInt()?.coerceIn(0, 99) ?: 0
-                        val activePrice = if (pct > 0 && discounted != null) discounted else regular
-                        pick.copy(
-                            eshopId = matched.fsId?.takeIf { it.isNotBlank() },
-                            publisher = matched.publisher?.trim().orEmpty(),
-                            imageUrl = resolveDocImageUrl(matched),
-                            eshopUrl = DealTitleNormalizer.resolveNintendoEshopUrl(matched.url),
-                            gameCategories = matched.gameCategoriesTxt.orEmpty().map { it.lowercase() },
-                            regularPriceEur = regular,
-                            currentPriceEur = activePrice,
-                            discountPercent = pct
-                        )
-                    }
+                    pick to matched
                 }
             }.awaitAll()
+        }
+
+        val nsuids = matchedPairs
+            .mapNotNull { (_, doc) -> pickPrimaryNsuid(doc?.nsuidTxt) }
+            .distinct()
+        val livePrices = if (nsuids.isNotEmpty()) {
+            runCatching { fetchLivePrices(nsuids) }.getOrDefault(emptyMap())
+        } else {
+            emptyMap()
+        }
+
+        matchedPairs.map { (pick, matched) ->
+            if (matched == null) {
+                pick
+            } else {
+                val nsuid = pickPrimaryNsuid(matched.nsuidTxt)
+                val live = nsuid?.let { livePrices[it] }
+                val regular = live?.regularPrice?.rawValue?.toDoubleOrNull()?.takeIf { it > 0.0 }
+                    ?: matched.priceRegularF?.takeIf { it > 0.0 }
+                val liveDisc = live?.discountPrice?.takeIf { disc ->
+                    val endIso = disc.endDatetime
+                    if (endIso.isNullOrBlank()) true
+                    else runCatching { Instant.parse(endIso) }.getOrNull()?.let { !it.isBefore(now) } ?: true
+                }
+                val (activePrice, pct) = if (live != null) {
+                    val discVal = liveDisc?.rawValue?.toDoubleOrNull()?.takeIf { it > 0.0 }
+                    if (discVal != null && regular != null && regular > discVal) {
+                        discVal to (((regular - discVal) / regular) * 100.0).roundToInt().coerceIn(1, 99)
+                    } else {
+                        regular to 0
+                    }
+                } else {
+                    val solrDisc = matched.priceDiscountedF?.takeIf { it > 0.0 }
+                    val solrPct = matched.priceDiscountPercentageF?.toInt()?.coerceIn(0, 99) ?: 0
+                    val price = if (solrPct > 0 && solrDisc != null) solrDisc else regular
+                    price to solrPct
+                }
+                pick.copy(
+                    eshopId = matched.fsId?.takeIf { it.isNotBlank() },
+                    publisher = matched.publisher?.trim().orEmpty(),
+                    imageUrl = resolveDocImageUrl(matched),
+                    eshopUrl = DealTitleNormalizer.resolveNintendoEshopUrl(matched.url),
+                    gameCategories = matched.gameCategoriesTxt.orEmpty().map { it.lowercase() },
+                    regularPriceEur = regular,
+                    currentPriceEur = activePrice,
+                    discountPercent = pct
+                )
+            }
         }
     }
 
@@ -277,6 +324,7 @@ class NintendoEshopClient(
         switch2Docs: List<SolrDoc>,
         recentDocs: List<SolrDoc>,
         tasteDocs: List<SolrDoc>,
+        popularLiveDocs: List<SolrDoc> = emptyList(),
         discountedChartIds: List<String>
     ): List<RankedCandidate> {
         val byId = LinkedHashMap<String, RankedCandidate>()
@@ -319,6 +367,19 @@ class NintendoEshopClient(
                     popTaste = index + 1
                 )
             )
+        }
+        popularLiveDocs.forEachIndexed { index, doc ->
+            val id = doc.fsId?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
+            val existing = byId[id]
+            if (existing == null) {
+                byId[id] = RankedCandidate(
+                    id = id,
+                    doc = doc,
+                    popAll = index + 1
+                )
+            } else if (index + 1 < existing.popAll) {
+                byId[id] = existing.copy(popAll = index + 1)
+            }
         }
 
         val missingChartIds = discountedChartIds.filter { it !in byId }
@@ -511,35 +572,42 @@ class NintendoEshopClient(
     }
 
     /**
-     * Builds a shortlist (~75-85 titles) across Best Sellers, overall pre-score,
-     * fresh discounts, Switch 2 highlights, and liked categories for fast batch Steam enrichment.
+     * Builds an expanded shortlist (~140-165 titles) across Best Sellers, overall pre-score,
+     * fresh discounts, Switch 2 highlights, prestige indie/major publishers, and liked categories
+     * for fast batch Steam enrichment without starving niche gems.
      */
     private fun buildShortlist(
         deals: List<Deal>,
         preferredCategories: List<String>,
         now: Instant
     ): List<Deal> {
-        val eligible = deals.filter { it.regularPriceEur >= 5.0 && it.discountPercent >= 20 }
+        val eligible = deals.filter { it.regularPriceEur >= 5.0 && it.discountPercent >= 15 }
         val deduped = eligible
             .sortedByDescending { it.hotScore + if (it.platform == Platform.SWITCH_2) 4.0 else 0.0 }
             .distinctBy { DealTitleNormalizer.normalize(it.title) }
 
         val picked = LinkedHashMap<String, Deal>()
         deduped.filter { it.chartRank != null }.forEach { picked[it.id] = it }
-        deduped.take(42).forEach { picked[it.id] = it }
+        deduped.filter { it.id !in picked }.take(65).forEach { picked[it.id] = it }
         deduped.filter { deal ->
-            DealScorer.discountAgeDays(deal.startsAtIso, now) <= 7.5 &&
-                deal.discountPercent >= 35 &&
-                deal.regularPriceEur >= 10.0
-        }.take(24).forEach { picked[it.id] = it }
-        deduped.filter { it.platform == Platform.SWITCH_2 }
-            .take(22)
+            deal.id !in picked &&
+                DealScorer.discountAgeDays(deal.startsAtIso, now) <= 7.5 &&
+                deal.discountPercent >= 20 &&
+                deal.regularPriceEur >= 9.99
+        }.take(25).forEach { picked[it.id] = it }
+        deduped.filter { it.id !in picked && it.platform == Platform.SWITCH_2 }
+            .take(30)
             .forEach { picked[it.id] = it }
+        deduped.filter { deal ->
+            deal.id !in picked &&
+                DealScorer.isKnownMajorPublisher(deal.publisher) &&
+                deal.regularPriceEur >= 9.99
+        }.take(45).forEach { picked[it.id] = it }
 
         if (preferredCategories.isNotEmpty()) {
             val catSet = preferredCategories.toSet()
-            deduped.filter { deal -> deal.gameCategories.any { it in catSet } }
-                .take(22)
+            deduped.filter { deal -> deal.id !in picked && deal.gameCategories.any { it in catSet } }
+                .take(25)
                 .forEach { picked[it.id] = it }
         }
 
@@ -640,8 +708,20 @@ class NintendoEshopClient(
     }
 
     private fun lookupSteamAppId(normalizedTitle: String): SteamAppIdLookup {
+        val primary = querySteamStoreSearch(term = normalizedTitle, targetTitle = normalizedTitle)
+        if (primary != SteamAppIdLookup.NotFound) return primary
+
+        // Fallback for eShop edition subtitles (e.g., "Cyberpunk 2077: Ultimate Edition" -> "cyberpunk 2077")
+        val canonical = DealTitleNormalizer.canonicalKey(normalizedTitle)
+        if (canonical.isNotBlank() && canonical != normalizedTitle) {
+            return querySteamStoreSearch(term = canonical, targetTitle = normalizedTitle)
+        }
+        return SteamAppIdLookup.NotFound
+    }
+
+    private fun querySteamStoreSearch(term: String, targetTitle: String): SteamAppIdLookup {
         val searchUrl = steamSearchUrl.toHttpUrl().newBuilder()
-            .addQueryParameter("term", normalizedTitle)
+            .addQueryParameter("term", term)
             .addQueryParameter("cc", "IT")
             .build()
 
@@ -650,9 +730,14 @@ class NintendoEshopClient(
             json.decodeFromString<SteamStoreSearchResponse>(searchBody).items
         }.getOrElse { return SteamAppIdLookup.TransientError }
 
-        val matchedId = searchItems.firstOrNull { item ->
-            DealTitleNormalizer.matchesSteamTitle(item.name.orEmpty(), normalizedTitle)
-        }?.id
+        val matchedId = searchItems
+            .filterNot { DealTitleNormalizer.isSteamSupplementaryItem(it.name.orEmpty()) }
+            .mapNotNull { item ->
+                val score = DealTitleNormalizer.scoreTitleMatch(item.name.orEmpty(), targetTitle)
+                if (score > 0) item.id to score else null
+            }
+            .maxByOrNull { (_, score) -> score }
+            ?.first
         return if (matchedId != null) SteamAppIdLookup.Found(matchedId) else SteamAppIdLookup.NotFound
     }
 
@@ -807,6 +892,7 @@ private data class FetchBundle(
     val switch2: List<SolrDoc>,
     val recent: List<SolrDoc>,
     val taste: List<SolrDoc>,
+    val popularLive: List<SolrDoc>,
     val charts: List<NintendoChartEntry>
 )
 

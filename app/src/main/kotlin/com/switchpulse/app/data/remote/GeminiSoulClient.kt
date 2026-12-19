@@ -110,7 +110,7 @@ class GeminiSoulClient(
         Result.success(
             GamerSoulProfile(
                 archetypeTitle = archetype.take(64),
-                soulSummary = summary.take(700),
+                soulSummary = summary.take(1000),
                 corePillars = parsed.corePillars.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.take(5),
                 redFlags = parsed.redFlags.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.take(4),
                 signature = computeSignature(effectiveModel, likedGames, userTastePrompt, provider),
@@ -221,16 +221,21 @@ class GeminiSoulClient(
         return """
             Sei uno psicologo del game design e curatore videoludico.
             Analizza TUTTI i giochi nella libreria dell'utente, i suoi voti 1-5★, i commenti personali in cui spiega perché ha amato o scartato un titolo e le sue preferenze testuali.
-            Devi estrapolare l'ANIMA profonda di questo videogiocatore: non limitarti a elencare i generi, ma cogli che tipo di soddisfazione ludica cerca (es. flow meccanico, rigore tattico, immediatezza arcade, senso di scoperta, ritmo, tolleranza alla difficoltà, insofferenza per dialoghi o grinding).
+
+            REGOLE FONDAMENTALI DI ANALISI:
+            1. NON ridurre un giocatore sfaccettato a una caricatura monodimensionale: cogli TUTTE le sue anime reali (es. se ama sia sistemi/deduzione sia esplorazione atmosferica/combattimento, sia storie d'autore o sandbox creativi, cattura questa alternanza).
+            2. Dai forte peso a IDENTITÀ ARTISTICA, DIREZIONE VISIVA, MUSICA E ATMOSFERA se emergono dalle sue note o dai suoi 5★ (es. attrazione per gotico, fiabe cupe, surrealismo, o rifiuto di estetiche anonime/derivative).
+            3. Sii preciso sui confini dei "no" (red flag): distingui ad esempio tra "dialoghi riempitivi/banali" vs "grande scrittura d'autore", tra "horror puro di fuga continua" vs "atmosfera cupa/inquietante", tra "sfida troppo facile/sciocca" vs "ritmo rilassato ma ispirato".
+            4. Cogli la soddisfazione ludica profonda: flow, segreti, buildcrafting, leggibilità dei pattern, rispetto per il tempo e l'intelligenza del giocatore.
 
             PREFERENZE TESTUALI:
             $extraPrefs
 
-            LIBRERIA E COMMENTI UTENTE:
+            LIBRERIA COMPLETA E COMMENTI UTENTE:
             $libraryBlock
 
             Rispondi ESCLUSIVAMENTE con un singolo oggetto JSON valido:
-            {"archetypeTitle":"<nome evocativo breve di 2-5 parole>","soulSummary":"<3-4 frasi in italiano incisive e personali che descrivono la tua anima da videogiocatore e le ragioni profonde dei tuoi gusti>","corePillars":["<pilastro 1>","<pilastro 2>","<pilastro 3>","<pilastro 4>"],"redFlags":["<cosa ti fa abbandonare un gioco 1>","<cosa ti allontana 2>"]}
+            {"archetypeTitle":"<nome evocativo breve di 2-6 parole>","soulSummary":"<4-5 frasi in italiano incisive, sfumate e personali che descrivono tutte le anime di questo giocatore, la sua sensibilità artistica/atmosferica e cosa cerca davvero>","corePillars":["<pilastro 1>","<pilastro 2>","<pilastro 3>","<pilastro 4>","<pilastro 5 opzionale>"],"redFlags":["<red flag precisa 1>","<red flag precisa 2>","<red flag precisa 3>"]}
         """.trimIndent()
     }
 
@@ -245,9 +250,9 @@ class GeminiSoulClient(
         val prevBlock = if (excludePreviousTitles.isEmpty()) "" else {
             "\nTITOLI GIÀ PROPOSTI IN PRECEDENZA — NON RIPETERLI PER NESSUN MOTIVO (scegli SOLO giochi diversi e freschi):\n${excludePreviousTitles.joinToString(", ")}\n"
         }
-        val notesBlock = likedGames
+        val notesBlock = prioritizeLibrary(likedGames)
             .filter { !it.userNote.isNullOrBlank() || it.rating != null || it.isOwned }
-            .take(25)
+            .take(60)
             .joinToString("\n") { g ->
                 val r = g.rating?.let { "${it}★" } ?: if (g.isOwned) "Posseduto" else "Salvato"
                 val ownedSuffix = if (g.isOwned && g.rating != null) " · posseduto" else ""
@@ -271,9 +276,9 @@ class GeminiSoulClient(
             val gemCount = 2
             val coreCount = count - gemCount
             """
-            COMPOZIONE ESATTA DEI $count GIOCHI:
-            - Primi $coreCount giochi ("isHiddenGem": false): consigli principali su misura per la tua anima (anche titoli cult o apprezzati, non necessariamente in sconto).
-            - Ultimi $gemCount giochi ("isHiddenGem": true): 2 vere GEMME NASCOSTE su Nintendo Switch / Switch 2 — titoli indie, di nicchia o sottovalutati poco conosciuti dal grande pubblico ma sorprendentemente in linea coi tuoi pilastri.
+            COMPOSIZIONE ESATTA DEI $count GIOCHI:
+            - Primi $coreCount giochi ("isHiddenGem": false): consigli principali su misura per le DIVERSE sfaccettature della tua anima (varia i generi in base a TUTTI i tuoi 5★, NON proporre 4-5 giochi dello stesso genere!).
+            - Ultimi $gemCount giochi ("isHiddenGem": true): 2 vere GEMME NASCOSTE su Nintendo Switch / Switch 2 — titoli indie o di nicchia poco conosciuti ma con forte identità artistica, ottima critica e gameplay rifinito (niente cloni anonimi).
             """.trimIndent()
         } else {
             "Consiglia esattamente $count videogiochi disponibili su Nintendo Switch / Switch 2 da scoprire (\"isHiddenGem\": false)."
@@ -284,10 +289,12 @@ class GeminiSoulClient(
             $splitRule
 
             REGOLE TASSATIVE:
-            1. I giochi NON devono essere necessariamente in sconto ora: puoi consigliare capolavori a prezzo pieno, gemme indie, cult o classici perfetti per i suoi gusti.
-            2. DIVIETO ASSOLUTO di consigliare qualsiasi titolo già presente in `GIÀ IN LIBRERIA / GIÀ VOTATI / POSSEDUTI` (incluse edizioni speciali, deluxe o remastered dello stesso gioco).
-            3. Dai varietà reale ed evita qualsiasi titolo presente nella lista `TITOLI GIÀ PROPOSTI IN PRECEDENZA`.
-            4. Mantieni `reason` conciso (1-2 frasi brevi in italiano, 15-30 parole) così l'array JSON resti compatto e valido.
+            1. Proponi SOLO giochi REALMENTE usciti e acquistabili su Nintendo Switch / Switch 2 eShop (mai esclusive PC/mobile assenti da Switch).
+            2. I giochi NON devono essere necessariamente in sconto ora: punta alla massima qualità reale, identità artistica forte e assenza di gravi pecche di gameplay o porting rotti su Switch.
+            3. Copri le diverse sfaccettature dei suoi 5★ (es. non proporre solo puzzle/strategia se ama anche esplorazione, combattimento, atmosfere dark o grandi avventure).
+            4. DIVIETO ASSOLUTO di consigliare qualsiasi titolo già presente in `GIÀ IN LIBRERIA / GIÀ VOTATI / POSSEDUTI` (incluse edizioni speciali, deluxe o remastered dello stesso gioco).
+            5. Dai varietà reale ed evita qualsiasi titolo presente nella lista `TITOLI GIÀ PROPOSTI IN PRECEDENZA`.
+            6. Mantieni `reason` conciso (1-2 frasi brevi in italiano, 15-30 parole) citando qualità reali e stile del gioco, così l'array JSON resti compatto e valido.
 
             $soulSection
             Preferenze testuali: ${userTastePrompt.ifBlank { "(nessuna)" }}
@@ -303,9 +310,17 @@ class GeminiSoulClient(
         """.trimIndent()
     }
 
+    private fun prioritizeLibrary(likedGames: List<LikedGame>): List<LikedGame> =
+        likedGames.sortedWith(
+            compareByDescending<LikedGame> { !it.userNote.isNullOrBlank() }
+                .thenByDescending { it.rating == 5 || (it.rating != null && it.rating <= 2) }
+                .thenByDescending { it.rating ?: 0 }
+                .thenByDescending { it.isOwned }
+        )
+
     private fun formatLibraryBlock(likedGames: List<LikedGame>): String {
         if (likedGames.isEmpty()) return "(nessun gioco ancora in libreria)"
-        return likedGames.take(30).joinToString("\n") { g ->
+        return prioritizeLibrary(likedGames).take(80).joinToString("\n") { g ->
             val tags = (g.steamTagNames.take(4) + g.gameCategories).distinct().joinToString(", ")
             val ratingLabel = g.rating?.let { "${it}★" } ?: if (g.isOwned) "Posseduto" else "Salvato"
             val ownedTag = if (g.isOwned && g.rating != null) " · posseduto" else ""

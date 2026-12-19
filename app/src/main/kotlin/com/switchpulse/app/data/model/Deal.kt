@@ -173,6 +173,7 @@ data class GameExternalInsights(
  */
 object DealTitleNormalizer {
     private val TRADEMARKS = Regex("[™®©:]")
+    private val APOSTROPHES = Regex("['’`]")
     private val SWITCH_SUFFIX = Regex("\\s*[–\\-]\\s*nintendo switch.*$", RegexOption.IGNORE_CASE)
     private val SWITCH_EDITION = Regex("\\s*nintendo switch.*edition.*$", RegexOption.IGNORE_CASE)
     private val NON_ALNUM = Regex("[^a-z0-9 ]+")
@@ -181,11 +182,13 @@ object DealTitleNormalizer {
         "\\b(?:definitive|deluxe|complete|ultimate|collectors?|goty|remastered|remake|anniversary|enhanced|expanded|royal|directors?\\s*cut|edition|hd|collection|voidheart|gold|digital)\\b",
         RegexOption.IGNORE_CASE
     )
-    private val STEAM_EXCLUDED_WORDS = Regex("\\b(?:soundtrack|ost|artbook|demo)\\b", RegexOption.IGNORE_CASE)
+    private val STEAM_EXCLUDED_WORDS = Regex("\\b(?:soundtrack|ost|artbook|demo|playtest|prologue|beta)\\b", RegexOption.IGNORE_CASE)
+    private val SEQUEL_TOKEN_REGEX = Regex("^(?:[0-9]+|ii|iii|iv|v|vi|vii|viii|ix|x)\\b", RegexOption.IGNORE_CASE)
 
     fun normalize(title: String): String {
         val cleaned = title.lowercase()
             .replace(TRADEMARKS, "")
+            .replace(APOSTROPHES, "")
             .replace(SWITCH_SUFFIX, "")
             .replace(SWITCH_EDITION, "")
             .replace(NON_ALNUM, " ")
@@ -228,13 +231,40 @@ object DealTitleNormalizer {
     fun isSteamSupplementaryItem(rawName: String): Boolean =
         STEAM_EXCLUDED_WORDS.containsMatchIn(rawName)
 
+    /**
+     * Scores how well a catalog/Steam candidate title matches a target title:
+     * 3 = exact normalized match, 2 = exact canonical (edition-agnostic) match,
+     * 1 = safe prefix/subtitle match (explicitly rejecting sequel number mismatches such as
+     * "Slay the Spire" vs "Slay the Spire 2" or "Monster Train" vs "Monster Train 2"),
+     * 0 = no match.
+     */
+    fun scoreTitleMatch(rawCandidateName: String, rawTargetTitle: String): Int {
+        if (rawCandidateName.isBlank() || rawTargetTitle.isBlank()) return 0
+        val candidateNorm = normalize(rawCandidateName)
+        val targetNorm = normalize(rawTargetTitle)
+        if (candidateNorm == targetNorm) return 3
+
+        val candidateCanonical = canonicalKey(rawCandidateName)
+        val targetCanonical = canonicalKey(rawTargetTitle)
+        if (candidateCanonical == targetCanonical) return 2
+
+        if (targetNorm.length < 6 && candidateNorm.length < 6) return 0
+
+        val extraSuffix = when {
+            candidateNorm.startsWith("$targetNorm ") -> candidateNorm.removePrefix("$targetNorm ").trim()
+            targetNorm.startsWith("$candidateNorm ") -> targetNorm.removePrefix("$candidateNorm ").trim()
+            else -> return 0
+        }
+        if (extraSuffix.isBlank() || SEQUEL_TOKEN_REGEX.containsMatchIn(extraSuffix)) {
+            return 0
+        }
+        return 1
+    }
+
     fun matchesSteamTitle(rawCandidateName: String, normalizedTarget: String): Boolean {
         if (rawCandidateName.isBlank() || normalizedTarget.isBlank()) return false
         if (isSteamSupplementaryItem(rawCandidateName)) return false
-        val candidateNorm = normalize(rawCandidateName)
-        return candidateNorm == normalizedTarget ||
-            (normalizedTarget.length >= 6 &&
-                (candidateNorm.startsWith("$normalizedTarget ") || normalizedTarget.startsWith("$candidateNorm ")))
+        return scoreTitleMatch(rawCandidateName, normalizedTarget) > 0
     }
 
     fun resolveNintendoEshopUrl(rawUrl: String?): String {

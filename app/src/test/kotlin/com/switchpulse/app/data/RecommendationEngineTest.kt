@@ -321,4 +321,63 @@ class RecommendationEngineTest {
         assertTrue(reason.contains("52/100"))
         assertTrue(reason.contains("Action lineare ma fluido"))
     }
+
+    @Test
+    fun `in forYouOnlyMode a high AI soul match at shallow discount outranks a mediocre heavily discounted hot deal`() {
+        val liked = LikedGame(id = "g1", title = "Hollow Knight", steamTagNames = listOf("Metroidvania"), rating = 5)
+        val soulGem = Deal(
+            id = "queens-domain",
+            nsuid = null,
+            title = "Queen's Domain",
+            publisher = "Future Friends Games",
+            platform = Platform.SWITCH_2,
+            regularPriceEur = 19.99,
+            discountedPriceEur = 15.99,
+            discountPercent = 20,
+            endsAtIso = null,
+            popularityRank = 20,
+            hotScore = 62.0,
+            steamReviewCount = 450,
+            steamPositivePercent = 95,
+            eshopUrl = "https://www.nintendo.com/qd",
+            imageUrl = "",
+            aiAffinityScore = 95.0,
+            aiReason = "Esplorazione densa e combattimento metodico"
+        )
+        val mediocreHotDeal = Deal(
+            id = "generic-85",
+            nsuid = null,
+            title = "Generic Open World",
+            publisher = "Big Publisher",
+            platform = Platform.SWITCH_1,
+            regularPriceEur = 59.99,
+            discountedPriceEur = 8.99,
+            discountPercent = 85,
+            endsAtIso = null,
+            popularityRank = 1,
+            hotScore = 96.0,
+            steamReviewCount = 80000,
+            steamPositivePercent = 76,
+            eshopUrl = "https://www.nintendo.com/generic",
+            imageUrl = "",
+            aiAffinityScore = 58.0,
+            aiReason = "Valido ma derivativo"
+        )
+
+        val ranked = DealFilterEngine.filterTopTen(
+            rawDeals = listOf(mediocreHotDeal, soulGem),
+            settings = FilterSettings(
+                minDiscountPercent = 15,
+                minRegularPriceEur = 10f,
+                likedGames = listOf(liked),
+                recommendationWeight = 50,
+                forYouOnlyMode = true
+            ),
+            platformOverride = PlatformFilter.ALL,
+            limit = 10
+        )
+
+        assertEquals("queens-domain", ranked.first().id)
+        assertEquals(DealMatchSentiment.RECOMMENDED, ranked.first().matchSentiment)
+    }
 }

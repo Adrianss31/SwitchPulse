@@ -189,4 +189,29 @@ class DealFilterEngineTest {
         assertEquals(45, allEligible.size)
         assertEquals("45", allEligible.last().id)
     }
+
+    @Test
+    fun `selectCandidatesForAi excludes already-rated games across all platforms and reserves non-overlapping acclaimed gem slots`() {
+        val ratedSw2 = sampleDeal("rated-sw2", Platform.SWITCH_2, 29.99, 14.99, 50, 1, title = "Hollow Knight", hotScore = 115.0)
+        val fillers = (1..60).map { idx ->
+            sampleDeal("fill-$idx", Platform.SWITCH_1, 39.99, 19.99, 50, idx + 1, title = "Filler Game $idx", hotScore = 110.0 - idx)
+        }
+        val deepGem = sampleDeal("deep-gem", Platform.SWITCH_1, 19.99, 4.99, 75, 95, title = "Pentiment", hotScore = 40.0)
+            .copy(publisher = "Microsoft Studios", steamReviewCount = 9500, steamPositivePercent = 95)
+
+        val settings = FilterSettings(
+            minDiscountPercent = 30,
+            minRegularPriceEur = 10f,
+            likedGames = listOf(LikedGame(id = "rated-sw2", title = "Hollow Knight", rating = 5))
+        )
+
+        val candidates = DealFilterEngine.selectCandidatesForAi(
+            rawDeals = listOf(ratedSw2) + fillers + deepGem,
+            settings = settings,
+            limit = 65
+        )
+
+        assertFalse("Already-rated library title must not consume an AI slot", candidates.any { it.id == "rated-sw2" })
+        assertTrue("High-sentiment acclaimed gem outside raw top-40 should get a reserved AI slot", candidates.any { it.id == "deep-gem" })
+    }
 }

@@ -48,5 +48,28 @@ class DealScorerTest {
         assertTrue(DealScorer.isKnownMajorPublisher("Electronic Arts"))
         assertTrue(DealScorer.isNintendoFirstParty("Nintendo of Europe"))
         assertFalse(DealScorer.isNintendoFirstParty("The Nintendo Indie Helper"))
+        assertTrue(DealScorer.isKnownMajorPublisher("Playstack"))
+        assertTrue(DealScorer.isKnownMajorPublisher("Future Friends Games"))
+        assertTrue(DealScorer.isKnownMajorPublisher("Panic"))
+        assertTrue(DealScorer.isVerifiedQualityDeal(sampleDeal("Future Friends Games")))
+    }
+
+    @Test
+    fun `steam acclaim rewards high quality percentage over raw mega-volume`() {
+        val now = java.time.Instant.parse("2026-12-19T12:00:00Z")
+        val indieGem = sampleDeal(
+            publisher = "Indie Studio",
+            steamReviewCount = 1_500,
+            steamPositivePercent = 96
+        )
+        val mediocreOldAaa = sampleDeal(
+            publisher = "Indie Studio",
+            steamReviewCount = 120_000,
+            steamPositivePercent = 76
+        )
+
+        val gemHot = DealScorer.computeHotScore(indieGem, 1_500, 96, wasShortlisted = true, now = now)
+        val aaaHot = DealScorer.computeHotScore(mediocreOldAaa, 120_000, 76, wasShortlisted = true, now = now)
+        assertTrue("Expected 96% gem ($gemHot) to outrank 76% mega-volume ($aaaHot)", gemHot > aaaHot)
     }
 }

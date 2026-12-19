@@ -492,11 +492,39 @@ class GeminiReranker(
             userTastePrompt
         }
 
+        val positives = likedGames
+            .filter { it.isPositiveRating }
+            .sortedWith(compareByDescending<LikedGame> { it.rating ?: 0 }.thenByDescending { !it.userNote.isNullOrBlank() })
+            .take(22)
+        val negatives = likedGames
+            .filter { it.isNegativeRating }
+            .sortedWith(compareBy<LikedGame> { it.rating ?: 5 }.thenByDescending { !it.userNote.isNullOrBlank() })
+            .take(10)
+        val neutralsAndBacklog = likedGames
+            .filter { !it.isPositiveRating && !it.isNegativeRating && (it.rating == 3 || it.isOwned || !it.userNote.isNullOrBlank()) }
+            .sortedByDescending { !it.userNote.isNullOrBlank() }
+            .take(15)
+        val posText = if (positives.isEmpty()) "(nessuno)" else positives.joinToString("\n", transform = ::formatLibraryEntry)
+        val negText = if (negatives.isEmpty()) "(nessuno)" else negatives.joinToString("\n", transform = ::formatLibraryEntry)
+        val backlogText = if (neutralsAndBacklog.isEmpty()) "(nessuno)" else neutralsAndBacklog.joinToString("\n", transform = ::formatLibraryEntry)
+
+        val libraryContextSection = """
+            CONTESTO GUSTI REALI (solo riferimento interno per cogliere sfumature, estetica e preferenze — DIVIETO di nominare questi titoli nella risposta):
+            Apprezzati (4-5★):
+            $posText
+
+            Non piaciuti (1-2★):
+            $negText
+
+            Altri segnali / note (3★ / libreria):
+            $backlogText
+        """.trimIndent()
+
         val profileSection = if (gamerSoulProfile != null) {
             val pillars = gamerSoulProfile.corePillars.joinToString(" | ").ifBlank { "(non specificati)" }
             val redFlags = gamerSoulProfile.redFlags.joinToString(" | ").ifBlank { "(nessuno)" }
             """
-            ANIMA DA GIOCATORE (UNICO RIFERIMENTO DI GUSTO):
+            ANIMA DA GIOCATORE:
             - Archetipo: ${gamerSoulProfile.archetypeTitle}
             - Ritratto: ${gamerSoulProfile.soulSummary}
             - Cosa cerca (pilastri): $pillars
@@ -504,34 +532,20 @@ class GeminiReranker(
 
             PREFERENZE TESTUALI UTENTE:
             $tasteSection
+
+            $libraryContextSection
             """.trimIndent()
         } else {
-            val positives = likedGames.filter { it.isPositiveRating }.sortedByDescending { it.rating ?: 0 }.take(15)
-            val negatives = likedGames.filter { it.isNegativeRating }.sortedBy { it.rating ?: 0 }.take(10)
-            val neutralsAndBacklog = likedGames
-                .filter { !it.isPositiveRating && !it.isNegativeRating && (it.rating == 3 || it.isOwned || !it.userNote.isNullOrBlank()) }
-                .take(15)
-            val posText = if (positives.isEmpty()) "(nessuno)" else positives.joinToString("\n", transform = ::formatLibraryEntry)
-            val negText = if (negatives.isEmpty()) "(nessuno)" else negatives.joinToString("\n", transform = ::formatLibraryEntry)
-            val backlogText = if (neutralsAndBacklog.isEmpty()) "(nessuno)" else neutralsAndBacklog.joinToString("\n", transform = ::formatLibraryEntry)
             """
             PREFERENZE TESTUALI UTENTE:
             $tasteSection
 
-            CONTESTO GUSTI (solo per dedurre i tratti ricercati/evitati — NON citare questi titoli nella risposta):
-            Apprezzati (4-5★):
-            $posText
-
-            Non piaciuti (1-2★):
-            $negText
-
-            Altri segnali / note:
-            $backlogText
+            $libraryContextSection
             """.trimIndent()
         }
 
         val candidatesText = candidates.joinToString("\n") { deal ->
-            val tags = (deal.steamTagNames.take(5) + deal.gameCategories).distinct().joinToString(", ")
+            val tags = (deal.steamTagNames.take(7) + deal.gameCategories).distinct().joinToString(", ")
             val acclaim = if (deal.steamReviewCount > 0 && deal.steamPositivePercent != null) {
                 " | Steam ${deal.steamPositivePercent}% pos (${deal.steamReviewCount} rec)"
             } else {
@@ -541,26 +555,34 @@ class GeminiReranker(
                 deal.developer?.takeIf { it.isNotBlank() },
                 deal.publisher.takeIf { it.isNotBlank() }
             ).distinct().joinToString(" / ")
-            val blurb = deal.excerpt?.take(120)?.replace("\n", " ").orEmpty()
-            "- id=${deal.id} | ${deal.title} ($studio) | [$tags]$acclaim | -${deal.discountPercent}% | $blurb"
+            val priceInfo = String.format(
+                Locale.US,
+                "%.2f€->%.2f€ (-%d%%)",
+                deal.regularPriceEur,
+                deal.discountedPriceEur,
+                deal.discountPercent
+            )
+            val blurb = deal.excerpt?.take(240)?.replace("\n", " ").orEmpty()
+            "- id=${deal.id} | [${deal.platform.shortLabel}] ${deal.title} ($studio) | [$tags]$acclaim | $priceInfo | $blurb"
         }
 
         return """
-            Sei un critico e curatore esperto di videogiochi Nintendo Switch.
-            Valuta OGNI SINGOLO gioco in `OFFERTE CANDIDATE` esclusivamente su due assi:
-            1) Quanto il gioco è oggettivamente valido (qualità del gameplay loop, profondità, ritmo, direzione, accoglienza critica/Steam, resa su Switch).
-            2) Quanto rispecchia l'ANIMA DA GIOCATORE dell'utente (i pilastri che cerca e i red flag che evita) e le sue preferenze testuali.
+            Sei un critico e curatore esperto di videogiochi Nintendo Switch e Nintendo Switch 2.
+            Valuta OGNI SINGOLO gioco in `OFFERTE CANDIDATE` in modo critico e onesto (NON fidarti ciecamente della sinossi di marketing) su tre assi:
+            1) Qualità oggettiva reale: profondità e pulizia del gameplay loop, assenza di difetti noti (controlli legnosi, backtracking/RNG logorante, confusione visiva, sfida troppo facile o banale, porting rotti su Switch), accoglienza critica/Steam.
+            2) Identità artistica e atmosfera: premia giochi con stile visivo, musica e personalità riconoscibili; penalizza cloni derivativi o visivamente anonimi se il giocatore dà valore all'arte.
+            3) Affinità sfaccettata con l'utente: valuta rispetto a TUTTE le sue anime (voti, note reali, pilastri e preferenze) senza applicare red flag in modo cieco (es. non bocciare un capolavoro narrativo o gotico se incontra uno dei suoi lati reali e non cade nei suoi veri difetti odiati).
 
-            DIVIETO ASSOLUTO: NON citare, NON nominare e NON fare paragoni con altri videogiochi (né in `badge` né in `analysis`). Parla SOLO del gioco valutato, della sua qualità reale e di come incontra o contrasta l'anima del giocatore.
+            DIVIETO ASSOLUTO: NON citare, NON nominare e NON fare paragoni con altri videogiochi (né in `badge` né in `analysis`). Parla SOLO del gioco valutato, della sua qualità reale, della sua identità artistica e di come incontra o contrasta i gusti del giocatore.
 
             Scala score 0..100:
-            - 65..100: gioco di alta qualità e fortemente in linea con l'anima del giocatore
-            - 40..64: valido ma parzialmente allineato, o con compromessi rispetto a ciò che cerca/evita
-            - 0..39: debole qualitativamente oppure in contrasto con i red flag e l'anima del giocatore
+            - 72..100: titolo eccellente e fortemente in linea con una o più anime del giocatore (anche con forte identità artistica/qualità)
+            - 45..71: valido ma parzialmente allineato, esteticamente/meccanicamente derivativo, o con compromessi noti
+            - 0..44: debole qualitativamente, anonimo/banale, con gravi pecche di gameplay oppure in netto contrasto con i red flag del giocatore
 
-            REGOLA FONDAMENTALE: restituisci un oggetto JSON per TUTTI e ${candidates.size} i titoli elencati (inclusi quelli neutri 40..64, NON omettere alcun `id`).
+            REGOLA FONDAMENTALE: restituisci un oggetto JSON per TUTTI e ${candidates.size} i titoli elencati (inclusi quelli neutri 45..71, NON omettere alcun `id`).
             Restituisci SOLO un array JSON valido con questo schema esatto:
-            [{"id":"<id>","score":<0..100>,"badge":"<3-6 parole sintetiche su qualità e affinità, senza citare altri giochi>","analysis":"<2 frasi specifiche in italiano (25-45 parole): spiega la qualità reale del gioco, le sue meccaniche su Switch e perché incontra o contrasta la tua anima da giocatore, SENZA nominare altri titoli>"}]
+            [{"id":"<id>","score":<0..100>,"badge":"<3-6 parole sintetiche su qualità, stile e affinità, senza citare altri giochi>","analysis":"<2 frasi specifiche in italiano (25-45 parole): spiega la qualità reale del gioco, l'identità artistica e perché incontra o contrasta i gusti del giocatore, SENZA nominare altri titoli>"}]
 
             $profileSection
 
@@ -570,8 +592,8 @@ class GeminiReranker(
     }
 
     companion object {
-        const val MAX_CANDIDATES = 60
-        const val BATCH_SIZE = 20
+        const val MAX_CANDIDATES = 80
+        const val BATCH_SIZE = 15
 
         fun computeProfileSignature(
             modelId: String,
@@ -580,17 +602,18 @@ class GeminiReranker(
             provider: AiProvider = AiProvider.GEMINI,
             gamerSoulProfile: GamerSoulProfile? = null
         ): String {
+            val libSig = likedGames
+                .filter { it.rating != null || !it.userNote.isNullOrBlank() || it.isOwned }
+                .sortedBy { it.id }
+                .joinToString("|") {
+                    "${it.id}:${it.rating ?: 0}:${if (it.isOwned) 1 else 0}:${it.userNote.orEmpty().trim()}"
+                }
             val soulSig = if (gamerSoulProfile != null) {
-                "soul:${gamerSoulProfile.archetypeTitle}|${gamerSoulProfile.soulSummary}|${gamerSoulProfile.corePillars.joinToString(",")}|${gamerSoulProfile.redFlags.joinToString(",")}"
+                "soul:${gamerSoulProfile.archetypeTitle}|${gamerSoulProfile.soulSummary}|${gamerSoulProfile.corePillars.joinToString(",")}|${gamerSoulProfile.redFlags.joinToString(",")}#lib:$libSig"
             } else {
-                likedGames
-                    .filter { it.rating != null || !it.userNote.isNullOrBlank() || it.isOwned }
-                    .sortedBy { it.id }
-                    .joinToString("|") {
-                        "${it.id}:${it.rating ?: 0}:${if (it.isOwned) 1 else 0}:${it.userNote.orEmpty().trim()}"
-                    }
+                "lib:$libSig"
             }
-            val raw = "v2-soul:${provider.id}:$modelId#$soulSig#${userTastePrompt.trim()}"
+            val raw = "v3-soul:${provider.id}:$modelId#$soulSig#${userTastePrompt.trim()}"
             val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
             return digest.joinToString("") { "%02x".format(it) }.take(24)
         }

@@ -92,20 +92,29 @@ object DealFilterEngine {
     fun selectCandidatesForAi(
         rawDeals: List<Deal>,
         settings: FilterSettings,
-        limit: Int = 60
+        limit: Int = 80
     ): List<Deal> {
         val rawById = rawDeals.associateBy { it.id }
+        // Already-rated library titles already have deterministic "Il tuo voto: X★" badges in
+        // RecommendationEngine, so exclude them from consuming AI rerank budget.
+        val ratedGames = settings.likedGames.filter { it.rating != null }
+        val isAlreadyRated: (Deal) -> Boolean = { deal ->
+            ratedGames.isNotEmpty() &&
+                DealTitleNormalizer.matchesLibraryGame(deal.title, deal.id, ratedGames)
+        }
         val currentVisible = filterAllEligible(rawDeals, settings, settings.appPlatformFilter)
+            .filterNot(isAlreadyRated)
         val localBaseline = RecommendationEngine.applyRecommendations(
             deals = rawDeals.map { it.copy(aiAffinityScore = null, aiReason = null, aiDetailedReason = null) },
             settings = settings
         )
-        val primary = rankEligibleDeals(
+        val allBaselineEligible = rankEligibleDeals(
             scoredDeals = localBaseline,
             settings = settings,
             platformOverride = settings.appPlatformFilter,
-            limit = limit
-        )
+            limit = Int.MAX_VALUE
+        ).filterNot(isAlreadyRated)
+        val primary = allBaselineEligible.take(limit)
         if (limit <= 40) {
             val merged = LinkedHashSet<String>(limit)
             currentVisible.take(limit).forEach { merged += it.id }
@@ -113,14 +122,36 @@ object DealFilterEngine {
             return merged.mapNotNull { id -> rawById[id] }
         }
 
-        // Prioritize the exact visible feed (including sort/expiry filters) + immediate replacements,
-        // then reserve extra slots across Switch 2 / Switch 1 / discounted deals when budget permits.
+        // Prioritize the exact visible feed + immediate replacements, then explicitly reserve
+        // diversity slots for critically acclaimed indie gems (high Steam positive %), prestige
+        // publishers, and Switch 2 / Switch 1 highlights so gems outside raw top-40 hotScore
+        // still reach the AI reranker.
         val pickedIds = LinkedHashSet<String>(limit)
-        val primaryLimit = (limit - 12).coerceAtLeast(35)
+        val primaryLimit = (limit - 24).coerceAtLeast(36)
         currentVisible.take(primaryLimit).forEach { pickedIds += it.id }
         primary.take(primaryLimit).forEach { candidate ->
             if (pickedIds.size < primaryLimit) pickedIds += candidate.id
         }
+
+        // Critically acclaimed gems (≥88% positive on Steam) ranked by quality sentiment first
+        allBaselineEligible
+            .filter { it.id !in pickedIds && (it.steamPositivePercent ?: 0) >= 88 && it.steamReviewCount >= 150 }
+            .sortedWith(
+                compareByDescending<Deal> { it.steamPositivePercent ?: 0 }
+                    .thenByDescending { it.personalScore }
+            )
+            .take(14)
+            .forEach { candidate ->
+                if (pickedIds.size < limit) pickedIds += candidate.id
+            }
+
+        // Prestige indie / major publisher releases (catches Switch 2 / recent gems with low discount %)
+        allBaselineEligible
+            .filter { it.id !in pickedIds && DealScorer.isKnownMajorPublisher(it.publisher) && it.regularPriceEur >= 9.99 }
+            .take(12)
+            .forEach { candidate ->
+                if (pickedIds.size < limit) pickedIds += candidate.id
+            }
 
         val secondaryPlatforms = listOf(PlatformFilter.SWITCH_2, PlatformFilter.SWITCH_1, PlatformFilter.ALL)
             .filter { it != settings.appPlatformFilter }
@@ -130,10 +161,13 @@ object DealFilterEngine {
                 scoredDeals = localBaseline,
                 settings = settings,
                 platformOverride = platform,
-                limit = 16
-            ).forEach { candidate ->
-                if (pickedIds.size < limit) pickedIds += candidate.id
-            }
+                limit = 24
+            ).filterNot(isAlreadyRated)
+                .filter { it.id !in pickedIds }
+                .take(10)
+                .forEach { candidate ->
+                    if (pickedIds.size < limit) pickedIds += candidate.id
+                }
         }
         primary.drop(primaryLimit).forEach { candidate ->
             if (pickedIds.size < limit) pickedIds += candidate.id

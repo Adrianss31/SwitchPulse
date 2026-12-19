@@ -242,4 +242,45 @@ class GeminiSoulClientTest {
         assertEquals(2, picks.count { it.isHiddenGem })
         assertEquals("19.99", picks.first().estimatedPriceHint)
     }
+
+    @Test
+    fun `generateGamerSoul sends libraries larger than 30 titles without silent truncation`() = runBlocking {
+        val body = """
+            {
+              "candidates": [
+                {
+                  "content": {
+                    "parts": [
+                      {
+                        "text": "{\"archetypeTitle\":\"Esploratore Completo\",\"soulSummary\":\"Profilo completo.\",\"corePillars\":[\"Arte\",\"Sistemi\"],\"redFlags\":[\"Anonimato\"]}"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(body))
+
+        val bigLibrary = (1..38).map { idx ->
+            LikedGame(
+                id = "g-$idx",
+                title = "Game Title Number $idx",
+                rating = if (idx == 38) 5 else 4
+            )
+        }
+        val client = GeminiSoulClient(
+            httpClient = OkHttpClient(),
+            endpointOverride = server.url("/v1beta/models/gemini-4-hydrogen:generateContent").toString()
+        )
+        val result = client.generateGamerSoul(
+            apiKey = "AIzaTestKey",
+            likedGames = bigLibrary
+        )
+
+        assertTrue(result.isSuccess)
+        val reqBody = server.takeRequest().body.readUtf8()
+        assertTrue("Expected 38th game to be present in soul prompt", reqBody.contains("Game Title Number 38"))
+        assertTrue("Expected artistic identity guidance in soul prompt", reqBody.contains("IDENTITÀ ARTISTICA"))
+    }
 }
