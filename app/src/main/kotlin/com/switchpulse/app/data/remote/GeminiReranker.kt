@@ -30,6 +30,8 @@ object GeminiModels {
     const val OPENROUTER_DEEPSEEK_CHAT = "deepseek/deepseek-chat"
     const val OPENROUTER_GPT4O_MINI = "openai/gpt-4o-mini"
 
+    const val DEEPSEEK_FLASH = "deepseek-flash"
+    const val DEEPSEEK_V4_PRO = "deepseek-v4-pro"
     const val DEEPSEEK_CHAT = "deepseek-chat"
     const val DEEPSEEK_REASONER = "deepseek-reasoner"
 
@@ -86,14 +88,14 @@ object GeminiModels {
 
     val DEEPSEEK_DEFAULTS: List<GeminiModelInfo> = listOf(
         GeminiModelInfo(
-            id = DEEPSEEK_CHAT,
-            displayName = "DeepSeek Chat (V3)",
-            description = "Veloce ed economico, ideale per rerank e schede gioco",
+            id = DEEPSEEK_FLASH,
+            displayName = "DeepSeek Flash (V4.1)",
+            description = "Veloce ed economico, ideale per classifica (thinking off) e uso quotidiano",
             provider = AiProvider.DEEPSEEK
         ),
         GeminiModelInfo(
-            id = DEEPSEEK_REASONER,
-            displayName = "DeepSeek Reasoner (R1)",
+            id = DEEPSEEK_V4_PRO,
+            displayName = "DeepSeek V4 Pro",
             description = "Ragionamento profondo, ideale per Anima e Consigli",
             provider = AiProvider.DEEPSEEK
         )
@@ -102,7 +104,7 @@ object GeminiModels {
     fun defaultModelFor(provider: AiProvider, forSoul: Boolean = false): String = when (provider) {
         AiProvider.GEMINI -> if (forSoul) HYDROGEN else FLASH_LITE
         AiProvider.OPENROUTER -> OPENROUTER_FREE
-        AiProvider.DEEPSEEK -> if (forSoul) DEEPSEEK_REASONER else DEEPSEEK_CHAT
+        AiProvider.DEEPSEEK -> if (forSoul) DEEPSEEK_V4_PRO else DEEPSEEK_FLASH
     }
 
     fun defaultModelsFor(provider: AiProvider): List<GeminiModelInfo> = when (provider) {
@@ -277,7 +279,8 @@ class GeminiReranker(
                     temperature = 0.25,
                     maxOutputTokens = 6144,
                     expectJsonObject = false,
-                    enableGeminiGoogleSearch = false
+                    enableGeminiGoogleSearch = false,
+                    allowThinking = provider != AiProvider.DEEPSEEK
                 )
             ) {
                 is AiCallResult.Failure -> {
@@ -319,7 +322,8 @@ class GeminiReranker(
                     temperature = 0.2,
                     maxOutputTokens = 4096,
                     expectJsonObject = false,
-                    enableGeminiGoogleSearch = false
+                    enableGeminiGoogleSearch = false,
+                    allowThinking = provider != AiProvider.DEEPSEEK
                 )
             ) {
                 is AiCallResult.Success -> {

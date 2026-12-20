@@ -19,7 +19,8 @@ sealed interface AiCallResult {
     data class Failure(
         val message: String,
         val httpCode: Int? = null,
-        val retryAfterMs: Long? = null
+        val retryAfterMs: Long? = null,
+        val isTimeout: Boolean = false
     ) : AiCallResult
 }
 
@@ -85,7 +86,8 @@ class AiCompletionClient(
                 prompt = prompt,
                 temperature = temperature,
                 maxOutputTokens = maxOutputTokens,
-                expectJsonObject = expectJsonObject
+                expectJsonObject = expectJsonObject,
+                allowThinking = allowThinking
             )
         }
 
@@ -144,17 +146,27 @@ class AiCompletionClient(
                 }
             }
         }.getOrElse { err ->
-            AiCallResult.Failure("Timeout/errore rete ${provider.shortLabel}: ${err.message ?: "sconosciuto"}")
+            val timedOut = err is java.net.SocketTimeoutException ||
+                err is java.io.InterruptedIOException ||
+                err.message?.contains("timeout", ignoreCase = true) == true
+            AiCallResult.Failure(
+                message = "Timeout/errore rete ${provider.shortLabel}: ${err.message ?: "sconosciuto"}",
+                isTimeout = timedOut
+            )
         }
     }
 
     private fun isTransientFailure(failure: AiCallResult.Failure): Boolean {
-        val code = failure.httpCode ?: return true // network gate / IOException / DNS / timeout
+        // Never blindly retry long LLM read timeouts: the server may have already generated and
+        // billed thousands of tokens, so retrying 3-4x multiplies API cost without fixing slow calls.
+        if (failure.isTimeout) return false
+        val code = failure.httpCode ?: return true // network gate / IOException / DNS
+        if (code == 408) return false
         if (code == 429) {
             // Respect long quota windows: retrying sooner only burns more quota.
             return (failure.retryAfterMs ?: 0L) <= MAX_RETRY_AFTER_MS
         }
-        return code == 408 || code in 500..599
+        return code in 500..599
     }
 
     private fun backoffDelayMs(attempt: Int, retryAfterMs: Long?): Long {
@@ -249,13 +261,31 @@ class AiCompletionClient(
         prompt: String,
         temperature: Double,
         maxOutputTokens: Int,
-        expectJsonObject: Boolean
+        expectJsonObject: Boolean,
+        allowThinking: Boolean
     ): Request {
-        val isDeepSeekReasoner = provider == AiProvider.DEEPSEEK &&
+        val isDeepSeek = provider == AiProvider.DEEPSEEK
+        val isLegacyDeepSeekReasoner = isDeepSeek &&
             modelId.contains("reasoner", ignoreCase = true)
+        val isDeepSeekV4ThinkingDefault = isDeepSeek && (
+            modelId.contains("flash", ignoreCase = true) ||
+                modelId.contains("v4", ignoreCase = true) ||
+                modelId.contains("pro", ignoreCase = true)
+            )
+        // DeepSeek V4 models (e.g. deepseek-flash) enable Thinking Mode by default and can burn
+        // 4k-6k reasoning_content tokens per batch before writing JSON. Explicitly disable thinking
+        // when the caller requests fast structured output (reranker, connectivity test).
+        val deepSeekThinking = if (isDeepSeek && !allowThinking && !isLegacyDeepSeekReasoner) {
+            DeepSeekThinkingConfig(type = "disabled")
+        } else {
+            null
+        }
+        val deepSeekThinkingActive = isLegacyDeepSeekReasoner ||
+            (isDeepSeekV4ThinkingDefault && allowThinking)
+
         // Only DeepSeek's non-reasoner endpoint consistently enforces json_object without breaking arrays
         // or OpenRouter heterogeneous providers lacking json_object support.
-        val responseFormat = if (provider == AiProvider.DEEPSEEK && expectJsonObject && !isDeepSeekReasoner) {
+        val responseFormat = if (isDeepSeek && expectJsonObject && !isLegacyDeepSeekReasoner) {
             OpenAiResponseFormat(type = "json_object")
         } else {
             null
@@ -263,9 +293,10 @@ class AiCompletionClient(
         val reqObj = OpenAiChatRequest(
             model = modelId,
             messages = listOf(OpenAiRequestMessageDto(role = "user", content = prompt)),
-            temperature = if (isDeepSeekReasoner) null else temperature,
+            temperature = if (deepSeekThinkingActive) null else temperature,
             max_tokens = maxOutputTokens,
-            response_format = responseFormat
+            response_format = responseFormat,
+            thinking = deepSeekThinking
         )
         val builder = Request.Builder()
             .url(resolveEndpoint(provider, modelId))
@@ -331,12 +362,18 @@ class AiCompletionClient(
 }
 
 @Serializable
+private data class DeepSeekThinkingConfig(
+    val type: String
+)
+
+@Serializable
 private data class OpenAiChatRequest(
     val model: String,
     val messages: List<OpenAiRequestMessageDto>,
     val temperature: Double? = null,
     val max_tokens: Int? = null,
-    val response_format: OpenAiResponseFormat? = null
+    val response_format: OpenAiResponseFormat? = null,
+    val thinking: DeepSeekThinkingConfig? = null
 )
 
 @Serializable

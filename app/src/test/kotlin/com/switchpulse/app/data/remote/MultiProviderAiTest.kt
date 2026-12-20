@@ -213,4 +213,100 @@ class MultiProviderAiTest {
         assertEquals(null, insights.aiVerdict)
         assertTrue(insights.sourceLabel.contains("Steam"))
     }
+
+    @Test
+    fun `DeepSeek Flash rerank explicitly disables thinking mode while Soul keeps thinking enabled`() = runBlocking {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "choices": [
+                    {
+                      "message": {
+                        "role": "assistant",
+                        "content": "[{\"id\":\"d-301\",\"score\":91,\"badge\":\"Combat fulmineo\",\"analysis\":\"Gameplay rapido e preciso con identità visiva forte.\"}]"
+                      }
+                    }
+                  ]
+                }
+                """.trimIndent()
+            )
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "choices": [
+                    {
+                      "message": {
+                        "role": "assistant",
+                        "content": "{\"archetypeTitle\":\"Esploratore Tecnico\",\"soulSummary\":\"Ami sistemi eleganti e direzione artistica forte.\",\"corePillars\":[\"Gameplay pulito\"],\"redFlags\":[\"Grinding\"]}"
+                      }
+                    }
+                  ]
+                }
+                """.trimIndent()
+            )
+        )
+
+        val reranker = GeminiReranker(
+            httpClient = OkHttpClient(),
+            openAiEndpointOverride = server.url("/chat/completions").toString()
+        )
+        val rerankOutcome = reranker.rerank(
+            apiKey = "sk-ds-test",
+            likedGames = sampleLiked(),
+            candidates = listOf(sampleDeal()),
+            modelId = GeminiModels.DEEPSEEK_FLASH,
+            provider = AiProvider.DEEPSEEK
+        )
+        val rerankReq = server.takeRequest().body.readUtf8()
+        assertFalse(rerankOutcome.isError)
+        assertEquals(91.0, rerankOutcome.scores["d-301"]?.score)
+        assertTrue("Rerank must disable DeepSeek thinking mode", rerankReq.contains("\"thinking\":{\"type\":\"disabled\"}"))
+        assertTrue("Temperature should be sent when thinking is disabled", rerankReq.contains("\"temperature\":0.25"))
+
+        val soulClient = GeminiSoulClient(
+            httpClient = OkHttpClient(),
+            openAiEndpointOverride = server.url("/chat/completions").toString()
+        )
+        val soulRes = soulClient.generateGamerSoul(
+            apiKey = "sk-ds-test",
+            likedGames = sampleLiked(),
+            modelId = GeminiModels.DEEPSEEK_FLASH,
+            provider = AiProvider.DEEPSEEK
+        )
+        val soulReq = server.takeRequest().body.readUtf8()
+        assertTrue(soulRes.isSuccess)
+        assertFalse("Soul generation keeps thinking enabled", soulReq.contains("\"type\":\"disabled\""))
+        assertFalse("Thinking-enabled DeepSeek V4 omits temperature", soulReq.contains("\"temperature\""))
+    }
+
+    @Test
+    fun `AiCompletionClient does not multiply API billing by retrying read timeouts`() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBodyDelay(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .setBody("""{"choices":[{"message":{"content":"ok"}}]}""")
+        )
+        val fastTimeoutClient = OkHttpClient.Builder()
+            .readTimeout(120, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .build()
+        val aiClient = AiCompletionClient(
+            httpClient = fastTimeoutClient,
+            deepSeekEndpointOverride = server.url("/chat/completions").toString()
+        )
+
+        val res = aiClient.generate(
+            provider = AiProvider.DEEPSEEK,
+            apiKey = "sk-ds-test",
+            modelId = GeminiModels.DEEPSEEK_FLASH,
+            prompt = "Test timeout"
+        )
+
+        assertTrue(res is AiCallResult.Failure)
+        assertTrue((res as AiCallResult.Failure).isTimeout)
+        assertEquals("Read timeout must fail after 1 attempt without 4x retries", 1, server.requestCount)
+    }
 }

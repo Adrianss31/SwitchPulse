@@ -187,6 +187,8 @@ class GeminiModelsClient(
                 val id = dto.id.trim()
                 if (id.isBlank()) return@mapNotNull null
                 val (display, desc) = when (id) {
+                    GeminiModels.DEEPSEEK_FLASH -> "DeepSeek Flash (V4.1)" to "Veloce ed economico, ideale per classifica e uso quotidiano"
+                    GeminiModels.DEEPSEEK_V4_PRO -> "DeepSeek V4 Pro" to "Ragionamento profondo, ideale per Anima e Consigli"
                     GeminiModels.DEEPSEEK_CHAT -> "DeepSeek Chat (V3)" to "Veloce ed economico, ideale per rerank e schede gioco"
                     GeminiModels.DEEPSEEK_REASONER -> "DeepSeek Reasoner (R1)" to "Ragionamento profondo, ideale per Anima e Consigli"
                     else -> id to "Modello DeepSeek"
@@ -204,7 +206,15 @@ class GeminiModelsClient(
                 error("Nessun modello DeepSeek restituito dall'API")
             }
 
-            mapped.sortedBy { if (it.id == GeminiModels.DEEPSEEK_CHAT) 0 else if (it.id == GeminiModels.DEEPSEEK_REASONER) 1 else 2 }
+            mapped.sortedBy {
+                when (it.id) {
+                    GeminiModels.DEEPSEEK_FLASH -> 0
+                    GeminiModels.DEEPSEEK_V4_PRO -> 1
+                    GeminiModels.DEEPSEEK_CHAT -> 2
+                    GeminiModels.DEEPSEEK_REASONER -> 3
+                    else -> 4
+                }
+            }
         }
     }
 

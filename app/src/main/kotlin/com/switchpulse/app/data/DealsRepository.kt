@@ -170,18 +170,39 @@ class DealsRepository(
             if (cached.isEmpty()) {
                 return@runCatching "Nessuna offerta in cache: ricarica prima il feed."
             }
-            if (force) {
+            // Smart force: if a previous run for this exact profile signature only completed
+            // partially (some targets already paid for & saved in SQLite, others missing),
+            // resume and score only the missing ones instead of discarding and re-billing all 80.
+            // If all targets are already scored (or none are), honor a full forced refresh.
+            val rerankTask = settings.rerankTarget
+            val profileSig = geminiReranker.computeProfileSignature(
+                modelId = rerankTask.modelId,
+                likedGames = settings.likedGames,
+                userTastePrompt = settings.userTastePrompt,
+                provider = rerankTask.provider,
+                gamerSoulProfile = settings.gamerSoulProfile
+            )
+            val existingCached = preferences.database.getAiScoresForProfile(profileSig)
+            val targetsForCheck = DealFilterEngine
+                .selectCandidatesForAi(cached, settings, limit = GeminiReranker.MAX_CANDIDATES)
+                .ifEmpty { cached.sortedByDescending { it.hotScore }.take(GeminiReranker.MAX_CANDIDATES) }
+            val alreadyScoredCount = targetsForCheck.count {
+                DealTitleNormalizer.normalize(it.title) in existingCached
+            }
+            val effectiveForce = force && (alreadyScoredCount == 0 || alreadyScoredCount >= targetsForCheck.size)
+
+            if (effectiveForce) {
                 _skippedAiKeysFlow.value = emptySet()
             }
-            val cleared = if (force) {
+            val prepared = if (effectiveForce) {
                 cached.map { it.copy(aiAffinityScore = null, aiReason = null, aiDetailedReason = null) }
             } else {
                 cached
             }
             val applied = applyAiWithPerDealCache(
-                deals = cleared,
+                deals = prepared,
                 settings = settings,
-                force = force,
+                force = effectiveForce,
                 allowAiCall = true
             )
             val updated = applied.deals
@@ -758,7 +779,7 @@ class DealsRepository(
 
         fun defaultSharedHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(45, TimeUnit.SECONDS)
+            .readTimeout(65, TimeUnit.SECONDS)
             .build()
     }
 }

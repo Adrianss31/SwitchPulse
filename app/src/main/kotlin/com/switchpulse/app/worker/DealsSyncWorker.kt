@@ -31,15 +31,22 @@ class DealsSyncWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        // WorkManager constraints only guarantee a CONNECTED network, not a validated one:
-        // at night a Wi-Fi association without WAN would make every DNS lookup fail.
-        // Defer to WorkManager's backoff instead of burning a sync attempt on a dead network.
-        if (!NetworkStatus.isInternetValidated(applicationContext)) {
-            return Result.retry()
-        }
         val container = SwitchPulseApp.containerFrom(applicationContext)
         val repository = container.repository
         val settings = repository.preferences.getSettings()
+
+        // WorkManager constraints only guarantee a CONNECTED network, not a validated one:
+        // at night a Wi-Fi association without WAN would make every DNS lookup fail.
+        // Defer to WorkManager's backoff instead of burning a sync attempt on a dead network,
+        // and after a few failed attempts re-anchor cleanly to the next scheduled slot.
+        if (!NetworkStatus.isInternetValidated(applicationContext)) {
+            return if (runAttemptCount >= MAX_RETRY_ATTEMPTS) {
+                reanchorNextSlot(settings)
+                Result.failure()
+            } else {
+                Result.retry()
+            }
+        }
         val allowBackgroundAi = when (settings.backgroundRerankPolicy) {
             BackgroundRerankPolicy.OFF -> false
             BackgroundRerankPolicy.ALWAYS -> true
@@ -81,7 +88,26 @@ class DealsSyncWorker(
             }
         }
 
-        return if (refreshResult.isSuccess) Result.success() else Result.retry()
+        return if (refreshResult.isSuccess) {
+            reanchorNextSlot(settings)
+            Result.success()
+        } else if (runAttemptCount >= MAX_RETRY_ATTEMPTS) {
+            reanchorNextSlot(settings)
+            Result.failure()
+        } else {
+            Result.retry()
+        }
+    }
+
+    private fun reanchorNextSlot(settings: com.switchpulse.app.data.model.FilterSettings) {
+        SyncScheduler.schedulePeriodic(
+            context = applicationContext,
+            intervalHours = settings.syncIntervalHours,
+            preferredHour = settings.syncPreferredHour,
+            preferredMinute = settings.syncPreferredMinute,
+            replaceExisting = true,
+            minLeadSeconds = 300L
+        )
     }
 
     private fun isOnWifiOrUnmetered(): Boolean = NetworkStatus.isOnWifiOrUnmetered(applicationContext)
@@ -176,6 +202,7 @@ class DealsSyncWorker(
         private const val CHANNEL_PRICE_ALERTS = "switchpulse_price_alerts"
         private const val NOTIF_UPDATE_ID = 4201
         private const val NOTIF_PRICE_ALERT_BASE = 5000
+        private const val MAX_RETRY_ATTEMPTS = 4
         const val EXTRA_OPEN_UPDATES = "open_updates"
     }
 }
